@@ -1,0 +1,15 @@
+fastapi==0.162.0
+folium==0.20.0
+GeoAlchemy2==0.20.0
+geopandas==1.2.0
+networkx==3.7
+odfpy==1.4.1
+osmnx==2.1.1
+pandas==3.1.0
+psycopg==3.3.6
+pyogrio==0.13.0
+pyproj==3.8.0
+requests==2.34.2
+shapely==2.2.0
+SQLAlchemy==2.1.6
+uvicorn==0.54.0

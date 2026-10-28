@@ -1,0 +1,16 @@
+services:
+  db:
+    image: pgrouting/pgrouting:17-3.5-3.8
+    container_name: safewalk-db
+    environment:
+      POSTGRES_USER: safewalk
+      POSTGRES_PASSWORD: safewalk_dev
+      POSTGRES_DB: safewalk
+    ports:
+      # 本機已有 PostgreSQL 18 服務佔用 5432，容器改對外開 5433
+      - "5433:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+volumes:
+  pgdata:
