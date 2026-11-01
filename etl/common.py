@@ -66,3 +66,21 @@ def roc_to_date(s: str):
         return pd.Timestamp(int(y) + 1911, int(m), int(d))
     except (ValueError, TypeError):
         return pd.NaT
+
+
+def overpass(query, timeout=240):
+    """送出 Overpass QL 查詢；鏡像站輪流重試（主站常因負載回 502/504）。回傳 elements。"""
+    import time
+
+    import requests
+    attempts = OVERPASS_MIRRORS * 2
+    for i, mirror in enumerate(attempts):
+        try:
+            r = requests.post(f"{mirror}/interpreter", data={"data": query}, timeout=timeout,
+                              headers={"User-Agent": "SafeWalk-school-route-research/0.1"})
+            r.raise_for_status()
+            return r.json()["elements"]
+        except requests.RequestException:
+            if i == len(attempts) - 1:
+                raise
+            time.sleep(5)

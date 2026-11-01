@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SafeWalk 展示版</title>
+<link rel="stylesheet" href="../styles.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;700;900&display=swap">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="canvas-head">
+  <div class="kicker">SAFE ROUTE · 國中小安全通學</div>
+  <h1>SafeWalk · 互動原型</h1>
+  <p>左邊是學生端，路線、安心據點與事故熱點都來自後端 API 與臺北市開放資料；右邊是家長的手機，會即時收到行程分享、到校通知與緊急通報。</p>
+  <div class="controls">
+    <div class="ctl">
+      <div class="ctl-label">快速跳到畫面</div>
+      <div class="chips" id="jumps"></div>
+    </div>
+    <div class="ctl">
+      <div class="ctl-label">出發時間（決定日夜權重）</div>
+      <div class="segbar" id="departSeg"></div>
+    </div>
+    <div class="ctl">
+      <div class="ctl-label">模擬步行速度</div>
+      <div class="segbar" id="speedSeg"></div>
+    </div>
+  </div>
+</header>
+
+<main class="stage">
+  <section>
+    <div class="phone-label"><span class="ptag">A</span><b>學生端</b><span class="muted">可互動</span></div>
+    <div class="phone" id="student">
+      <div id="map"></div>
+      <div class="statusbar"><span class="clock"></span><div class="notch"></div><span>5G 86%</span></div>
+      <div id="top"></div>
+      <button id="layerBtn" data-act="openLayers" title="安心據點圖層">
+        <svg width="20" height="20" viewBox="0 0 24 24"><path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/></svg>
+        <span>據點</span>
+      </button>
+      <div id="sos">
+        <div id="sosBtn"><div>SOS</div></div>
+        <div id="sosHint">長按 3 秒</div>
+      </div>
+      <div id="sheet"></div>
+      <div id="overlay"></div>
+    </div>
+  </section>
+
+  <section>
+    <div class="phone-label"><span class="ptag">B</span><b>家長端 · 媽媽的手機</b>
+      <div class="segbar small" id="parentSeg"></div>
+    </div>
+    <div class="phone" id="parent"></div>
+  </section>
+</main>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

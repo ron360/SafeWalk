@@ -5,6 +5,7 @@
   - 點狀風險（公尺當量）：在某個點發生一次的風險，例如穿越無號誌大路口、經過事故熱點，
     不隨路段長短變化，避免長路段被過度懲罰
   - λ 決定「願意為安全多走多少路」：最快 = 0，通學友善最大
+  - 每種模式有繞路上限：先用最大的 λ 算，若比最快路線多走超過上限，就改用較小的 λ 重算
 
 所有特徵由 etl/network.py 預先計算並存於 routing.edges。
 """
@@ -24,21 +25,40 @@ class Weights:
     safe_spot: float     # 鄰近 24 小時超商或派出所（降低風險）
 
 
+# 一般權重：最快以外的模式共用的基準，安全指數也用它計算
 DAY = Weights(traffic=0.40, accident=0.25, darkness=0.05, construction=0.15,
               women_child=0.10, cctv=0.02, safe_spot=0.03)
 NIGHT = Weights(traffic=0.30, accident=0.15, darkness=0.25, construction=0.10,
                 women_child=0.15, cctv=0.03, safe_spot=0.05)
+# 通學友善：加重「走在沒有人行空間的車道上」，低年級最需要避免
+FRIENDLY_DAY = Weights(traffic=0.55, accident=0.20, darkness=0.05, construction=0.10,
+                       women_child=0.05, cctv=0.02, safe_spot=0.03)
+FRIENDLY_NIGHT = Weights(traffic=0.45, accident=0.12, darkness=0.25, construction=0.08,
+                         women_child=0.10, cctv=0.03, safe_spot=0.05)
 
-# 點狀風險（公尺當量）
-UNSAFE_CROSSING_M = 120   # 穿越無號誌、無行穿線的大路口
-HOTSPOT_M = 80            # 經過一處事故熱點
 
+@dataclass(frozen=True)
+class Mode:
+    label: str
+    lambdas: tuple       # 由大到小依序嘗試；繞路超過上限就改用下一個
+    day: Weights
+    night: Weights
+    crossing_m: float    # 點狀風險：穿越一次無號誌大路口相當於多走幾公尺
+    hotspot_m: float     # 點狀風險：經過一處事故熱點相當於多走幾公尺
+    cap_pct: float       # 繞路上限：比最快路線多 cap_pct 或 cap_min 分鐘，取較大者
+    cap_min: float
+
+
+# 參數由 backend/calibrate.py 以 300 趟模擬通學行程校準（150 所國小 × 2 個 400～1500 m 的家）
 MODES = {
-    "fastest": 0.0,
-    "balanced": 1.5,
-    "friendly": 4.0,
+    "fastest": Mode("最快", (0,), DAY, NIGHT, 0, 0, 0, 0),
+    # 略為繞道換取明顯風險降低：中位數多走約 3%，避開約 9 成事故熱點與無號誌穿越
+    "balanced": Mode("平衡", (1, 0.5), DAY, NIGHT, crossing_m=200, hotspot_m=120, cap_pct=0.30, cap_min=5),
+    # 安全優先：再多降低車道暴露，但繞路不超過 35% 或 6 分鐘
+    "friendly": Mode("通學友善", (6, 4, 3, 2, 1.5, 1), FRIENDLY_DAY, FRIENDLY_NIGHT,
+                     crossing_m=200, hotspot_m=120, cap_pct=0.35, cap_min=6),
 }
-MODE_LABELS = {"fastest": "最快", "balanced": "平衡", "friendly": "通學友善"}
+MODE_LABELS = {k: m.label for k, m in MODES.items()}
 
 
 def linear_risk_sql(w: Weights) -> str:
@@ -55,13 +75,15 @@ def linear_risk_sql(w: Weights) -> str:
     ))"""
 
 
-def point_risk_sql() -> str:
-    return f"(unsafe_crossing * {UNSAFE_CROSSING_M} + hotspot_n * {HOTSPOT_M})"
-
-
-def cost_sql(mode: str, night: bool) -> str:
-    lam = MODES[mode]
+def cost_sql(mode: str, night: bool, lam: float) -> str:
     if lam == 0:
         return "length_m"
-    w = NIGHT if night else DAY
-    return f"length_m * (1 + {lam} * {linear_risk_sql(w)}) + {lam} * {point_risk_sql()}"
+    m = MODES[mode]
+    w = m.night if night else m.day
+    return (f"length_m * (1 + {lam} * {linear_risk_sql(w)})"
+            f" + {lam} * (unsafe_crossing * {m.crossing_m} + hotspot_n * {m.hotspot_m})")
+
+
+def detour_limit_m(mode: str, fastest_m: float) -> float:
+    m = MODES[mode]
+    return fastest_m + max(fastest_m * m.cap_pct, m.cap_min * WALK_SPEED_M_PER_MIN)

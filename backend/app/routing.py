@@ -5,7 +5,8 @@ import os
 import psycopg
 from psycopg.rows import dict_row
 
-from .risk import MODES, WALK_SPEED_M_PER_MIN, cost_sql
+from .navigation import build_steps
+from .risk import DAY, MODES, NIGHT, WALK_SPEED_M_PER_MIN, cost_sql, detour_limit_m, linear_risk_sql
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "postgresql://safewalk:safewalk_dev@localhost:5433/safewalk")
 
@@ -14,25 +15,36 @@ SEARCH_MARGIN_DEG = 0.01
 
 NEAREST_NODE_SQL = """
 SELECT id FROM routing.nodes
-ORDER BY geom <-> ST_SetSRID(ST_MakePoint(%(lon)s, %(lat)s), 4326) LIMIT 1
+ORDER BY geom <-> ST_SetSRID(ST_MakePoint(%(lon)s, %(lat)s), 4326), id LIMIT 1
 """
 
-# %(edges_sql)s 由程式組出，只含數字與固定欄位名稱
+# %(edges_sql)s 與 __RISK__ 由程式組出，只含數字與固定欄位名稱
 ROUTE_SQL = """
 WITH path AS (
     SELECT p.seq, p.node, p.edge FROM pgr_dijkstra(%(edges_sql)s, %(source)s, %(target)s, directed => false) p
 ),
 seg AS (
+    -- 路段幾何的方向不一定與 source→target 一致，改以「哪一端靠近出發節點」決定是否反轉
     SELECT path.seq, e.*,
-           CASE WHEN e.source = path.node THEN e.geom ELSE ST_Reverse(e.geom) END AS dgeom
+           CASE WHEN ST_StartPoint(e.geom) <-> n.geom <= ST_EndPoint(e.geom) <-> n.geom
+                THEN e.geom ELSE ST_Reverse(e.geom) END AS dgeom
     FROM path JOIN routing.edges e ON e.id = path.edge
+              JOIN routing.nodes n ON n.id = path.node
 ),
 route AS (
     SELECT ST_MakeLine(dgeom ORDER BY seq) AS geom,
            SUM(length_m) AS length_m,
            SUM(length_m * sidewalk_cover) / NULLIF(SUM(length_m), 0) AS sidewalk_share,
            SUM(length_m) FILTER (WHERE construction) AS construction_m,
-           array_agg(id ORDER BY seq) AS edge_ids
+           SUM(length_m * __RISK__) / NULLIF(SUM(length_m), 0) AS avg_risk,
+           array_agg(id ORDER BY seq) AS edge_ids,
+           -- 語音導航用：每段的路名與進出方位角（以行走方向計）
+           json_agg(json_build_object(
+               'name', name, 'highway', highway, 'length_m', length_m,
+               'az_in', degrees(ST_Azimuth(ST_StartPoint(dgeom)::geography, ST_PointN(dgeom, 2)::geography)),
+               'az_out', degrees(ST_Azimuth(ST_PointN(dgeom, ST_NPoints(dgeom) - 1)::geography,
+                                            ST_EndPoint(dgeom)::geography)),
+               'lon', ST_X(ST_StartPoint(dgeom)), 'lat', ST_Y(ST_StartPoint(dgeom))) ORDER BY seq) AS segments
     FROM seg
 ),
 crossings AS (
@@ -44,11 +56,13 @@ crossings AS (
 )
 SELECT
     route.length_m, route.sidewalk_share, COALESCE(route.construction_m, 0) AS construction_m,
+    route.avg_risk, route.segments,
     ST_AsGeoJSON(route.geom, 6) AS geojson,
     crossings.signalized, crossings.crosswalk_only, crossings.unsafe AS unsafe_crossings,
-    (SELECT COUNT(*) FROM routing.accident_hotspots h
+    (SELECT json_agg(json_build_object('lon', ST_X(h.geom), 'lat', ST_Y(h.geom), 'n', h.n))
+       FROM routing.accident_hotspots h
        WHERE h.geom && ST_Expand(route.geom, 0.0003)
-         AND ST_DWithin(h.geom::geography, route.geom::geography, 20)) AS hotspots,
+         AND ST_DWithin(h.geom::geography, route.geom::geography, 20)) AS hotspot_points,
     (SELECT COUNT(*) FROM opendata.accidents a
        WHERE a.geom && ST_Expand(route.geom, 0.0003)
          AND ST_DWithin(a.geom::geography, route.geom::geography, 20)) AS accidents,
@@ -81,30 +95,72 @@ def nearest_node(conn, lon, lat):
     return conn.execute(NEAREST_NODE_SQL, {"lon": lon, "lat": lat}).fetchone()["id"]
 
 
-def edges_sql(mode, night, start, end):
+LENGTH_SQL = """
+SELECT SUM(e.length_m) AS length_m
+FROM pgr_dijkstra(%(edges_sql)s, %(source)s, %(target)s, directed => false) p JOIN routing.edges e ON e.id = p.edge
+"""
+
+
+def edges_sql(mode, night, lam, start, end):
     minx, maxx = sorted((start[0], end[0]))
     miny, maxy = sorted((start[1], end[1]))
     m = SEARCH_MARGIN_DEG
-    return (f"SELECT id, source, target, {cost_sql(mode, night)} AS cost FROM routing.edges "
-            f"WHERE geom && ST_MakeEnvelope({minx - m}, {miny - m}, {maxx + m}, {maxy + m}, 4326)")
+    return (f"SELECT id, source, target, {cost_sql(mode, night, lam)} AS cost FROM routing.edges "
+            f"WHERE geom && ST_MakeEnvelope({minx - m}, {miny - m}, {maxx + m}, {maxy + m}, 4326) "
+            # 固定順序：成本相同的路線也每次選同一條
+            f"ORDER BY id")
 
 
-def plan(conn, start, end, mode, night=False):
+def plan(conn, start, end, mode, night=False, lam=None, nodes=None):
     """start / end 為 (lon, lat)。回傳路線幾何與沿途統計。"""
-    row = conn.execute(ROUTE_SQL, {
-        "edges_sql": edges_sql(mode, night, start, end),
-        "source": nearest_node(conn, *start),
-        "target": nearest_node(conn, *end),
-    }).fetchone()
+    lam = MODES[mode].lambdas[0] if lam is None else lam
+    source, target = nodes or (nearest_node(conn, *start), nearest_node(conn, *end))
+    sql = ROUTE_SQL.replace("__RISK__", linear_risk_sql(NIGHT if night else DAY))
+    row = conn.execute(sql, {"edges_sql": edges_sql(mode, night, lam, start, end), "source": source, "target": target}).fetchone()
     if row is None or row["length_m"] is None:
         return None
     row["mode"] = mode
+    row["lambda"] = lam
     row["minutes"] = round(row["length_m"] / WALK_SPEED_M_PER_MIN, 1)
     row["geometry"] = json.loads(row.pop("geojson"))
     row["stores"] = row["stores"] or []
     row["police"] = row["police"] or []
+    row["hotspot_points"] = row["hotspot_points"] or []
+    row["hotspots"] = len(row["hotspot_points"])
+    row["safety_score"] = safety_score(row)
+    row["steps"] = build_steps(row.pop("segments"))
     return row
 
 
+def safety_score(r):
+    """0~100 的安全指數，給使用者快速比較用：
+    從 100 扣掉沿途平均線性風險（滿分風險扣 60），再依點狀風險逐項扣分。"""
+    score = (100 - 60 * float(r["avg_risk"] or 0) - 5 * r["hotspots"] - 5 * r["unsafe_crossings"]
+             - 3 * r["women_child_zones"])
+    return max(0, min(100, round(score)))
+
+
+def pick_lambda(conn, start, end, mode, night, nodes, limit_m):
+    """依序試 λ（由大到小），回傳第一個繞路不超過上限的 λ；都超過就用最小的。"""
+    lambdas = MODES[mode].lambdas
+    for lam in lambdas[:-1]:
+        row = conn.execute(LENGTH_SQL, {"edges_sql": edges_sql(mode, night, lam, start, end),
+                                        "source": nodes[0], "target": nodes[1]}).fetchone()
+        if row["length_m"] is not None and row["length_m"] <= limit_m:
+            return lam
+    return lambdas[-1]
+
+
 def plan_all(conn, start, end, night=False):
-    return {mode: plan(conn, start, end, mode, night) for mode in MODES}
+    nodes = (nearest_node(conn, *start), nearest_node(conn, *end))
+    fastest = plan(conn, start, end, "fastest", night, nodes=nodes)
+    out = {"fastest": fastest}
+    for mode in MODES:
+        if mode == "fastest":
+            continue
+        if fastest is None:
+            out[mode] = None
+            continue
+        lam = pick_lambda(conn, start, end, mode, night, nodes, detour_limit_m(mode, fastest["length_m"]))
+        out[mode] = plan(conn, start, end, mode, night, lam, nodes)
+    return out

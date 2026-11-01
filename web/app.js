@@ -1,0 +1,909 @@
+/* SafeWalk 使用者版。路線、據點、學校、熱點皆來自後端 API；
+   分享與 SOS 先用手機內建的分享／簡訊功能送出（不需後端），之後再接 Firebase 推播。
+   網址加上 ?sim 可在電腦上模擬步行測試導航。 */
+'use strict';
+
+const API = '';  // 與後端同源（FastAPI 以 /app 提供本頁）
+const ORDER = ['fastest', 'balanced', 'friendly'];
+const STYLE = {
+  fastest:  { stroke: '#7a7a7d', dash: '9 6', text: '#5d5d60', fit: '白天、趕時間、家長陪同', at: 0.3 },
+  balanced: { stroke: '#749dc4', dash: null,  text: '#416180', fit: '一般日常通學', at: 0.5 },
+  friendly: { stroke: '#2c455d', dash: null,  text: '#1d2d3d', fit: '低年級、夜間、獨自通學', at: 0.7 },
+};
+const RED = 'oklch(0.56 0.19 27)', STEEL = '#416180';
+const WALK_M_PER_MIN = 66.7;
+const HOLD_MS = 3000;
+const FENCE_BUFFER_M = 50;   // 進入校園圍籬 50 公尺內即視為到校（路網通常只到校門外的馬路）
+const OFF_ROUTE_M = 40;      // 連續 3 次 GPS 定位離路線超過此距離就重新規劃
+const SIM_M_PER_S = 14;      // 模擬步行：約 10 倍速
+const TAIPEI_BBOX = [121.45, 24.95, 121.67, 25.22];
+const TILES = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
+const SIM = new URLSearchParams(location.search).has('sim');
+const ARROW = {
+  right: ['m15 14 5-5-5-5', 'M4 20v-7a4 4 0 0 1 4-4h12'],
+  left: ['m9 14-5-5 5-5', 'M20 20v-7a4 4 0 0 0-4-4H4'],
+  uturn: ['M9 14 4 9l5-5', 'M4 9h10.5a5.5 5.5 0 0 1 0 11H11'],
+  up: ['m5 12 7-7 7 7', 'M12 19V5'],
+};
+
+/* ---------- 偏好設定（只存在這支手機） ---------- */
+const PREF_KEY = 'safewalk.prefs.v1';
+const P = loadPrefs();
+function loadPrefs() {
+  const base = { contacts: [], home: null, recent: [], voice: true, remind: true };
+  try { return { ...base, ...JSON.parse(localStorage.getItem(PREF_KEY) || '{}') }; } catch (e) { return base; }
+}
+function savePrefs() { try { localStorage.setItem(PREF_KEY, JSON.stringify(P)); } catch (e) { /* 私密模式等情況無法儲存 */ } }
+
+const S = {
+  from: null, to: null, routes: null, mode: 'friendly', night: false, depart: null,
+  loading: false, error: '', spots: [], hotspots: [],
+  view: 'home', panel: null, spot: null, picking: null, sheetMin: false,
+  edit: { field: 'to', from: '', to: '', fromSel: null, toSel: null, results: [], msg: '' },
+  layerOn: true, nearOnly: false,
+  nav: null, arrived: false, toast: null, contactEdit: null,
+  sos: { hold: 0, type: null, police: null, pos: null },
+  gps: null,  // 最近一次定位 [lon, lat]
+  pin: null,  // 在地圖上點選的地點（設為家／前往）
+};
+
+/* ---------- 幾何工具（公尺，臺北緯度的平面近似） ---------- */
+const KX = 111320 * Math.cos(25.05 * Math.PI / 180), KY = 110540;
+const dist = (a, b) => Math.hypot((a[0] - b[0]) * KX, (a[1] - b[1]) * KY);
+const lineOf = r => r.geometry.type === 'LineString' ? r.geometry.coordinates : r.geometry.coordinates.flat();
+function cumulative(pts) {
+  const c = [0];
+  for (let i = 1; i < pts.length; i++) c.push(c[i - 1] + dist(pts[i - 1], pts[i]));
+  return c;
+}
+function pointAt(pts, cum, d) {
+  for (let i = 1; i < pts.length; i++) {
+    if (cum[i] >= d) {
+      const t = (d - cum[i - 1]) / ((cum[i] - cum[i - 1]) || 1);
+      return { p: [pts[i - 1][0] + (pts[i][0] - pts[i - 1][0]) * t, pts[i - 1][1] + (pts[i][1] - pts[i - 1][1]) * t], i };
+    }
+  }
+  return { p: pts[pts.length - 1], i: pts.length };
+}
+function project(pts, cum, q) {
+  let best = { d: Infinity, along: 0 };
+  for (let i = 1; i < pts.length; i++) {
+    const a = pts[i - 1], b = pts[i];
+    const vx = (b[0] - a[0]) * KX, vy = (b[1] - a[1]) * KY, wx = (q[0] - a[0]) * KX, wy = (q[1] - a[1]) * KY;
+    const l2 = vx * vx + vy * vy || 1;
+    const t = Math.max(0, Math.min(1, (wx * vx + wy * vy) / l2));
+    const d = Math.hypot(wx - vx * t, wy - vy * t);
+    if (d < best.d) best = { d, along: cum[i - 1] + t * Math.sqrt(l2) };
+  }
+  return best;
+}
+function inRing(p, ring) {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const [xi, yi] = ring[i], [xj, yj] = ring[j];
+    if ((yi > p[1]) !== (yj > p[1]) && p[0] < (xj - xi) * (p[1] - yi) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+const polysOf = g => !g ? [] : g.type === 'Polygon' ? [g.coordinates] : g.type === 'MultiPolygon' ? g.coordinates : [];
+function fenceDistance(p, g) {
+  const polys = polysOf(g);
+  if (polys.some(poly => inRing(p, poly[0]) && !poly.slice(1).some(h => inRing(p, h)))) return 0;
+  return Math.min(Infinity, ...polys.map(poly => project(poly[0], cumulative(poly[0]), p).d));
+}
+const inTaipei = p => p[0] >= TAIPEI_BBOX[0] && p[0] <= TAIPEI_BBOX[2] && p[1] >= TAIPEI_BBOX[1] && p[1] <= TAIPEI_BBOX[3];
+
+/* ---------- 時間 ---------- */
+const pad = n => String(n).padStart(2, '0');
+const hhmm = d => pad(d.getHours()) + ':' + pad(d.getMinutes());
+function departDate() {
+  const d = new Date();
+  if (S.depart) { const [h, m] = S.depart.split(':'); d.setHours(+h, +m, 0, 0); }
+  return d;
+}
+function eta(minutes) { const d = S.nav ? new Date() : departDate(); d.setMinutes(d.getMinutes() + Math.round(minutes)); return hhmm(d); }
+const isoLocal = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+
+/* ---------- API ---------- */
+async function api(path, params) {
+  let res;
+  try { res = await fetch(API + path + '?' + new URLSearchParams(params)); }
+  catch (e) { throw new Error('無法連線到伺服器，請確認網路或稍後再試'); }
+  if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || res.statusText);
+  return res.json();
+}
+
+async function loadRoutes() {
+  if (!S.from || !S.to) return;
+  S.view = 'routes'; S.loading = true; S.error = ''; S.routes = null; S.spot = null;
+  render(); drawMap(true);
+  try {
+    const q = { from_lat: S.from.lat, from_lon: S.from.lon, to_lat: S.to.lat, to_lon: S.to.lon };
+    if (S.depart) q.depart_at = isoLocal(departDate());
+    const res = await api('/routes', q);
+    S.routes = Object.fromEntries(res.routes.map(r => [r.mode, r]));
+    S.night = res.night;
+    await loadContext();
+  } catch (e) {
+    S.error = e.message === 'Not Found' ? '這兩個地點之間找不到可步行的路線' : e.message;
+  }
+  S.loading = false;
+  render(); drawMap(true);
+}
+
+// 沿線的安心據點與事故熱點
+async function loadContext() {
+  const all = ORDER.flatMap(m => lineOf(S.routes[m]));
+  const lons = all.map(p => p[0]), lats = all.map(p => p[1]);
+  const box = [Math.min(...lons), Math.min(...lats), Math.max(...lons), Math.max(...lats)];
+  const c = [(box[0] + box[2]) / 2, (box[1] + box[3]) / 2];
+  const radius = Math.min(2000, Math.round(Math.max(...all.map(p => dist(p, c))) + 250));
+  const m = 0.003;
+  const [spots, ov] = await Promise.all([
+    api('/safe-spots', { lat: c[1], lon: c[0], radius_m: radius, limit: 500 }),
+    api('/overlays', { min_lon: box[0] - m, min_lat: box[1] - m, max_lon: box[2] + m, max_lat: box[3] + m }),
+  ]);
+  S.spots = spots.map((s, i) => ({ ...s, id: 's' + i }));
+  const lines = ORDER.map(k => { const pts = lineOf(S.routes[k]); return [pts, cumulative(pts)]; });
+  S.hotspots = ov.accident_hotspots.map(h => ({ n: h.n, p: h.geometry.coordinates }))
+    .filter(h => lines.some(([pts, cum]) => project(pts, cum, h.p).d < 150));
+}
+
+/* ---------- 定位 ---------- */
+function getPosition() {
+  return new Promise((resolve, reject) => {
+    if (!navigator.geolocation) return reject(new Error('這個裝置不支援定位'));
+    navigator.geolocation.getCurrentPosition(
+      p => resolve([p.coords.longitude, p.coords.latitude]),
+      e => reject(new Error(e.code === 1 ? '沒有定位權限，請在瀏覽器設定允許定位' : '暫時無法取得目前位置')),
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 30000 });
+  });
+}
+async function myLocationPlace() {
+  const p = await getPosition();
+  S.gps = p; drawMe();
+  if (!inTaipei(p)) throw new Error('目前位置不在臺北市；路線資料目前只涵蓋臺北市');
+  return { name: '我的位置', addr: '目前 GPS 定位', glyph: '定', lon: p[0], lat: p[1] };
+}
+
+/* ---------- 地圖 ---------- */
+const map = L.map('map', { zoomControl: false }).setView([25.045, 121.535], 13);
+L.tileLayer(TILES, { attribution: '© OpenStreetMap', maxZoom: 19 }).addTo(map);
+const layers = { pin: L.layerGroup().addTo(map), fence: L.layerGroup().addTo(map), routes: L.layerGroup().addTo(map), hot: L.layerGroup().addTo(map),
+  spots: L.layerGroup().addTo(map), labels: L.layerGroup().addTo(map), ends: L.layerGroup().addTo(map), me: L.layerGroup().addTo(map) };
+const icon = html => L.divIcon({ html, className: '', iconSize: null });
+let meMarker = null;
+
+map.on('click', async e => {
+  if (!S.picking) return dropPin(e.latlng);
+  let p = { name: '地圖上選的位置', addr: `${e.latlng.lat.toFixed(5)}, ${e.latlng.lng.toFixed(5)}`, glyph: '點', lon: e.latlng.lng, lat: e.latlng.lat };
+  if (!inTaipei([p.lon, p.lat])) { toast('路線資料目前只涵蓋臺北市，請選臺北市內的位置'); return; }
+  const field = S.picking;
+  S.picking = null;
+  if (field !== 'home') {
+    try { p = toPlace(await api('/reverse', { lat: p.lat, lon: p.lon })); } catch (err) { /* 查不到名稱就用預設 */ }
+  }
+  if (field === 'home') {
+    P.home = { ...p, name: '家', glyph: '家', addr: '自訂的家' }; savePrefs();
+    toast('已設定家的位置');
+    if (S.edit.homeFor) { const f = S.edit.homeFor; S.edit.homeFor = null; return choosePlace(f, P.home); }
+    S.panel = 'settings'; render(); return;
+  }
+  choosePlace(field, p);
+});
+
+// 首頁或路線頁點地圖：放一根大頭針，查出地點名稱，提供「設為家」「前往」
+async function dropPin(ll) {
+  if (S.view === 'nav' || S.panel) return;
+  const p = { lon: ll.lng, lat: ll.lat };
+  if (!inTaipei([p.lon, p.lat])) { clearPin(); return toast('這裡不在臺北市。SafeWalk 目前只有臺北市的路網與安全資料'); }
+  S.spot = null;
+  S.pin = { name: '查詢地點中…', addr: '', glyph: '點', kind: 'point', ...p };
+  drawPin(); renderOverlay();
+  try { const place = toPlace(await api('/reverse', { lat: p.lat, lon: p.lon })); if (S.pin && S.pin.lon === p.lon) S.pin = { ...place, ...p }; }
+  catch (err) { if (S.pin) S.pin = { ...S.pin, name: '地圖上選的位置' }; }
+  renderOverlay();
+}
+function drawPin() {
+  layers.pin.clearLayers();
+  if (S.pin) L.marker([S.pin.lat, S.pin.lon], { icon: icon('<div class="m-pin"></div>'), interactive: false, zIndexOffset: 1100 }).addTo(layers.pin);
+}
+function clearPin() { S.pin = null; drawPin(); }
+
+function currentRoute() { return S.nav ? S.nav.route : S.routes && S.routes[S.mode]; }
+function spotDistances() {
+  const r = currentRoute();
+  if (!r) return S.spots;
+  const pts = lineOf(r), cum = cumulative(pts);
+  return S.spots.map(s => ({ ...s, toRoute: Math.round(project(pts, cum, [s.lon, s.lat]).d) }));
+}
+// 預設顯示路線 150 公尺內的據點；開啟篩選後只留 100 公尺內
+function visibleSpots() { return S.layerOn ? spotDistances().filter(s => s.toRoute <= (S.nearOnly ? 100 : 150)) : []; }
+
+function wide() { return innerWidth >= 760; }
+function fitPadding() {
+  return wide() ? { paddingTopLeft: [440, 40], paddingBottomRight: [90, 40] }
+    : { paddingTopLeft: [30, $('top').offsetHeight + 40], paddingBottomRight: [80, sheetHeight() + 30] };
+}
+
+function drawMap(fit) {
+  for (const k of ['fence', 'routes', 'hot', 'spots', 'labels', 'ends']) layers[k].clearLayers();
+  if (S.to) {
+    if (S.to.fence) L.geoJSON(S.to.fence, { style: { color: '#94bce3', weight: 1, dashArray: '3 3', fillColor: '#e0e6ee', fillOpacity: .7 }, interactive: false }).addTo(layers.fence);
+    L.marker([S.to.lat, S.to.lon], { icon: icon(`<div class="m-school"><div>${S.to.fence ? '校' : '終'}</div><i></i><span>${esc(S.to.name)}</span></div>`), interactive: false }).addTo(layers.ends);
+  }
+  if (S.from && !S.nav) L.marker([S.from.lat, S.from.lon], { icon: icon('<div class="m-from"></div>'), interactive: false }).addTo(layers.ends);
+  const navRoute = S.nav && S.nav.route;
+  if (S.routes || navRoute) {
+    const list = navRoute ? [[S.nav.key, navRoute]] : [...ORDER.filter(m => m !== S.mode), S.mode].map(m => [m, S.routes[m]]);
+    for (const [m, r] of list) {
+      const sel = navRoute || m === S.mode, st = STYLE[m] || STYLE.friendly;
+      const ll = lineOf(r).map(p => [p[1], p[0]]);
+      L.polyline(ll, { color: '#fff', weight: sel ? 12 : 8, opacity: 1, interactive: false }).addTo(layers.routes);
+      const line = L.polyline(ll, { color: sel ? st.stroke : '#b9c6d3', weight: sel ? 7 : 4.5, dashArray: st.dash, opacity: 1, lineJoin: 'round', bubblingMouseEvents: false }).addTo(layers.routes);
+      if (!navRoute) line.on('click', () => selectMode(m));
+    }
+    if (navRoute) S.nav.doneLine = L.polyline([], { color: '#b7b7ba', weight: 7, interactive: false }).addTo(layers.routes);
+    else {
+      for (const m of ORDER) {
+        const r = S.routes[m], pts = lineOf(r), cum = cumulative(pts);
+        const p = pointAt(pts, cum, cum[cum.length - 1] * STYLE[m].at).p, on = m === S.mode;
+        const st = on ? `background:${STYLE[m].text};color:#fff;border-color:${STYLE[m].text}` : '';
+        L.marker([p[1], p[0]], { icon: icon(`<div class="m-label" style="${st}"><b>${Math.round(r.minutes)} 分</b><span>${r.label}</span></div>`), zIndexOffset: on ? 900 : 800 })
+          .on('click', () => selectMode(m)).addTo(layers.labels);
+      }
+    }
+    const r = currentRoute(), pts = lineOf(r), cum = cumulative(pts);
+    for (const h of S.hotspots) {
+      const near = project(pts, cum, h.p).d < 20;
+      L.marker([h.p[1], h.p[0]], { icon: icon(`<div class="m-hot ${near ? '' : 'dim'}" title="事故熱點"><span><b>!</b></span></div>`), interactive: false }).addTo(layers.hot);
+    }
+    for (const s of visibleSpots()) {
+      const kind = s.kind === 'police' ? 'police' : 'store';
+      L.marker([s.lat, s.lon], { icon: icon(`<div class="m-spot ${kind}">${kind === 'police' ? '警' : '店'}</div>`) })
+        .on('click', () => { S.spot = s.id; renderOverlay(); }).addTo(layers.spots);
+    }
+    if (fit) map.fitBounds(L.latLngBounds(list.flatMap(([, rr]) => lineOf(rr).map(p => [p[1], p[0]]))), { ...fitPadding(), maxZoom: 17 });
+  } else if (fit && (S.from || S.to)) {
+    const pts = [S.from, S.to].filter(Boolean).map(p => [p.lat, p.lon]);
+    if (pts.length === 1) map.setView(pts[0], 16); else map.fitBounds(pts, { ...fitPadding(), maxZoom: 16 });
+  }
+  drawMe();
+}
+
+function mePos() { return S.nav ? S.nav.me : S.gps; }
+function drawMe() {
+  const p = mePos();
+  if (!p) { layers.me.clearLayers(); meMarker = null; return; }
+  if (!meMarker) meMarker = L.marker([p[1], p[0]], { icon: icon('<div class="m-me"><i></i></div>'), interactive: false, zIndexOffset: 1000 }).addTo(layers.me);
+  else meMarker.setLatLng([p[1], p[0]]);
+}
+
+function selectMode(m) { S.mode = m; S.spot = null; render(); drawMap(); }
+
+/* ---------- 起訖點 ---------- */
+let searchT = null;
+function openEdit(field) {
+  clearPin();
+  S.edit = { field, from: S.from ? S.from.name : '', to: S.to ? S.to.name : '', fromSel: S.from, toSel: S.to, results: [], msg: '' };
+  S.panel = 'edit'; S.spot = null; renderOverlay();
+  const el = $(field === 'from' ? 'inFrom' : 'inTo');
+  if (el) { el.focus(); el.select(); }
+}
+function choosePlace(field, p) {
+  const e = S.edit;
+  e[field] = p.name; e[field + 'Sel'] = p; e.results = []; e.msg = '';
+  const other = field === 'from' ? 'to' : 'from';
+  if (e.fromSel && e.toSel) {
+    if (dist([e.fromSel.lon, e.fromSel.lat], [e.toSel.lon, e.toSel.lat]) < 30) { e.msg = '起點和終點太近了，請重新選擇'; S.panel = 'edit'; return renderOverlay(); }
+    S.from = e.fromSel; S.to = e.toSel; S.panel = null; S.mode = 'friendly';
+    if (S.to.kind && S.to.kind !== 'point') rememberRecent(S.to);
+    return loadRoutes();
+  }
+  // 另一欄還沒選：留在編輯頁，換填另一欄
+  e.field = other; S.panel = 'edit';
+  renderOverlay();
+  const el = $(other === 'from' ? 'inFrom' : 'inTo');
+  if (el) el.focus();
+}
+// 輸入的地點看起來在臺北市以外時提示（路線資料只涵蓋臺北市）
+const TAIPEI_DISTRICTS = ['中正', '大同', '中山', '松山', '大安', '萬華', '信義', '士林', '北投', '內湖', '南港', '文山'];
+const OTHER_CITIES = /(新北|基隆|桃園|新竹|苗栗|臺中|台中|彰化|南投|雲林|嘉義|臺南|台南|高雄|屏東|宜蘭|花蓮|臺東|台東|澎湖|金門|連江)[市縣]?/;
+const NEW_TAIPEI = /(板橋|三重|中和|永和|新莊|新店|土城|蘆洲|汐止|樹林|淡水|林口|五股|泰山|鶯歌|三峽|深坑|石碇|坪林|烏來|八里|瑞芳|金山|萬里)/;
+function outsideTaipei(q, hasResults) {
+  const city = q.match(OTHER_CITIES);
+  if (city) return city[0];
+  const district = q.match(/(\S{2})區/);
+  if (district && !TAIPEI_DISTRICTS.includes(district[1])) return district[0];
+  // 新北市地名常與臺北市路名重疊（例如北投的中和街），沒有搜尋結果時才提示
+  const nt = !hasResults && q.match(NEW_TAIPEI);
+  return nt ? nt[0] : null;
+}
+
+const KIND = {
+  school: ['校', '學校'], station: ['站', '車站'], road: ['路', '道路'], address: ['址', '地址'], landmark: ['景', '地標'],
+  store: ['店', '超商'], police: ['警', '派出所'], poi: ['點', '地點'], point: ['點', '地圖上的位置'],
+};
+// API 回傳的地點 → 前端使用的格式
+function toPlace(r) {
+  const k = KIND[r.kind] || KIND.poi;
+  return { name: r.name, addr: [k[1], r.address].filter(Boolean).join(' · '), glyph: k[0], kind: r.kind,
+    lon: r.lon, lat: r.lat, fence: r.geofence || null };
+}
+function rememberRecent(p) {
+  P.recent = [p, ...P.recent.filter(x => x.name !== p.name)].slice(0, 5);
+  savePrefs();
+}
+function searchPlaces() {
+  clearTimeout(searchT);
+  const e = S.edit, q = (e[e.field] || '').trim();
+  if (!q || e[e.field + 'Sel']) { e.results = []; renderEditList(); return; }
+  // 同樣符合時，離目前位置（沒有就用地圖中心）近的排前面
+  const c = S.gps || [map.getCenter().lng, map.getCenter().lat];
+  searchT = setTimeout(async () => {
+    try {
+      const res = await api('/places', { q, lon: c[0], lat: c[1], limit: 15 });
+      if ((e[e.field] || '').trim() !== q) return;  // 使用者已經改了字，丟掉過期結果
+      e.results = res.map(toPlace); e.msg = '';
+    } catch (err) { e.results = []; e.msg = err.message; }
+    renderEditList();
+  }, 200);
+}
+async function pickMyLocation(field) {
+  S.edit.msg = '正在取得目前位置…'; renderEditList();
+  try { choosePlace(field, await myLocationPlace()); }
+  catch (err) { S.edit.msg = err.message; renderEditList(); }
+}
+
+/* ---------- 導航 ---------- */
+function buildPrompts(route, dest) {
+  const pts = lineOf(route), cum = cumulative(pts), list = [];
+  for (const s of route.steps || []) {
+    if (s.action === 'depart') list.push({ at: 0, text: s.instruction });
+    else if (s.action !== 'arrive' && s.action !== 'straight') list.push({ at: s.start_m - 30, text: '前方 30 公尺' + s.instruction });
+  }
+  for (const h of route.hotspot_points || []) {
+    list.push({ at: project(pts, cum, [h.lon, h.lat]).along - 45, warn: true, text: '前方路口是事故熱點，請停、看、聽再通過' });
+  }
+  if (P.remind) {
+    for (const s of [...(route.police || []).map(p => ({ ...p, t: '派出所' })), ...(route.stores || []).map(p => ({ ...p, t: '超商' }))]) {
+      const name = s.t === '派出所' ? s.name : s.brand + (s.name ? ' ' + s.name : '');
+      list.push({ at: project(pts, cum, [s.lon, s.lat]).along - 60, text: `前方有${name}，需要時可以進去求助` });
+    }
+  }
+  list.push({ at: cum[cum.length - 1] - 60, text: dest.fence ? `即將抵達${dest.name}，請從校門口進入` : `即將抵達${dest.name}` });
+  return list.map(p => ({ ...p, at: Math.max(0, p.at) })).sort((a, b) => a.at - b.at);
+}
+
+function setNavRoute(route) {
+  const n = S.nav, pts = lineOf(route), cum = cumulative(pts);
+  Object.assign(n, { route, pts, cum, total: cum[cum.length - 1], pos: 0, me: pts[0], prompts: buildPrompts(route, n.dest), fired: 0, off: 0 });
+}
+function startNav(route, key, dest) {
+  stopNav();
+  S.nav = { key, dest, caption: '', warn: false, gps: 'waiting', watch: null, timer: null };
+  setNavRoute(route);
+  S.view = 'nav'; S.panel = null; S.spot = null; S.arrived = false;
+  render(); drawMap(false);
+  map.setView([S.nav.pts[0][1], S.nav.pts[0][0]], 17);
+  if (SIM) startSim();
+  else if (navigator.geolocation) {
+    S.nav.watch = navigator.geolocation.watchPosition(onFix, onGpsError, { enableHighAccuracy: true, maximumAge: 2000, timeout: 20000 });
+  } else onGpsError({ code: 0 });
+  update();
+}
+function onFix(pos) {
+  const n = S.nav; if (!n || n.timer) return;
+  const p = [pos.coords.longitude, pos.coords.latitude];
+  S.gps = p; n.gps = 'ok'; n.me = p;
+  const q = project(n.pts, n.cum, p);
+  if (q.d > OFF_ROUTE_M) {
+    if (++n.off >= 3 && !n.rerouting) return reroute(p);
+  } else {
+    n.off = 0;
+    n.pos = Math.max(n.pos, q.along);  // GPS 飄移時不倒退
+  }
+  update();
+}
+function onGpsError(e) {
+  if (!S.nav) return;
+  S.nav.gps = e.code === 1 ? 'denied' : 'unavailable';
+  renderSheet();
+}
+function startSim() {
+  const n = S.nav;
+  if (n.watch !== null) { navigator.geolocation.clearWatch(n.watch); n.watch = null; }
+  n.gps = 'sim';
+  n.timer = setInterval(() => {
+    n.pos = Math.min(n.total, n.pos + SIM_M_PER_S / 10);
+    n.me = pointAt(n.pts, n.cum, n.pos).p;
+    update();
+  }, 100);
+  renderSheet();
+}
+async function reroute(p) {
+  const n = S.nav;
+  n.rerouting = true; n.caption = '已偏離路線，正在重新規劃…'; n.warn = false; speak('已偏離路線，重新規劃');
+  renderTop();
+  try {
+    const res = await api('/routes', { from_lat: p[1], from_lon: p[0], to_lat: n.dest.lat, to_lon: n.dest.lon, night: S.night });
+    const r = res.routes.find(x => x.mode === n.key) || res.routes.find(x => x.mode === 'friendly');
+    if (S.nav === n) { setNavRoute(r); drawMap(false); }
+  } catch (e) { n.caption = '重新規劃失敗：' + e.message; }
+  n.rerouting = false;
+  update();
+}
+function stopNav() {
+  const n = S.nav;
+  if (n) {
+    if (n.timer) clearInterval(n.timer);
+    if (n.watch !== null && navigator.geolocation) navigator.geolocation.clearWatch(n.watch);
+  }
+  try { speechSynthesis.cancel(); } catch (e) { /* 不支援語音 */ }
+}
+function update() {
+  const n = S.nav; if (!n) return;
+  while (n.fired < n.prompts.length && n.prompts[n.fired].at <= n.pos) {
+    const q = n.prompts[n.fired++];
+    n.caption = q.text; n.warn = !!q.warn; speak(q.text);
+  }
+  const { i } = pointAt(n.pts, n.cum, n.pos);
+  if (n.doneLine) n.doneLine.setLatLngs([...n.pts.slice(0, i), pointAt(n.pts, n.cum, n.pos).p].map(c => [c[1], c[0]]));
+  drawMe();
+  if (!map.getBounds().pad(-0.25).contains([n.me[1], n.me[0]])) map.panTo([n.me[1], n.me[0]], { animate: true });
+  // 到校：進入校園圍籬 50 公尺內；非學校目的地則走到終點附近
+  const near = n.dest.fence ? fenceDistance(n.me, n.dest.fence) <= FENCE_BUFFER_M : false;
+  if (near || n.pos >= n.total - 15) return arrive(near);
+  renderTop(); updateNavSheet();
+}
+function speak(t) {
+  if (!P.voice) return;
+  try { const u = new SpeechSynthesisUtterance(t); u.lang = 'zh-TW'; u.rate = 1.05; speechSynthesis.cancel(); speechSynthesis.speak(u); } catch (e) { /* 無語音引擎 */ }
+}
+function nextTurn() { const n = S.nav; return (n.route.steps || []).find(s => ['left', 'right', 'uturn'].includes(s.action) && s.start_m > n.pos); }
+function remainMin() { return S.nav ? Math.max(0, Math.ceil((S.nav.total - S.nav.pos) / WALK_M_PER_MIN)) : 0; }
+function arrive(viaFence) {
+  const n = S.nav;
+  stopNav(); n.timer = null;
+  S.arrived = true; n.viaFence = viaFence; n.arrivedAt = hhmm(new Date());
+  speak('已抵達' + n.dest.name);
+  render();
+}
+function endNav() {
+  stopNav();
+  S.nav = null; S.view = S.routes ? 'routes' : 'home'; S.arrived = false; S.panel = null;
+  render(); drawMap(true);
+}
+
+/* ---------- 分享（手機內建分享或簡訊，不經過伺服器） ---------- */
+const mapLink = p => `https://maps.google.com/?q=${p[1].toFixed(6)},${p[0].toFixed(6)}`;
+const phones = () => P.contacts.map(c => c.phone.replace(/\D/g, ''));
+const smsHref = body => `sms:${phones().join(',')}?&body=${encodeURIComponent(body)}`;
+async function shareText(text) {
+  if (navigator.share) {
+    try { await navigator.share({ text }); return; } catch (e) { if (e.name === 'AbortError') return; }
+  }
+  if (P.contacts.length) { location.href = smsHref(text); return; }
+  try { await navigator.clipboard.writeText(text); toast('已複製，可以貼到 LINE 傳給家人'); }
+  catch (e) { toast('請先在設定新增家人的電話'); }
+}
+function tripText() {
+  const r = currentRoute(), p = mePos() || [S.from.lon, S.from.lat];
+  const label = S.nav && !STYLE[S.nav.key] ? '前往據點' : r.label;
+  return `我出發去${(S.nav ? S.nav.dest : S.to).name}了，走「${label}」路線，預計 ${eta(S.nav ? remainMin() : r.minutes)} 到。目前位置：${mapLink(p)}`;
+}
+
+/* ---------- SOS ---------- */
+let holdT = null;
+const sosBtn = document.getElementById('sosBtn');
+sosBtn.addEventListener('pointerdown', e => {
+  e.preventDefault(); clearInterval(holdT);
+  const t0 = Date.now();
+  holdT = setInterval(() => {
+    const v = Math.min(1, (Date.now() - t0) / HOLD_MS);
+    S.sos.hold = v; renderSos();
+    if (v >= 1) { clearInterval(holdT); S.sos.hold = 0; renderSos(); openSos(); }
+  }, 30);
+});
+for (const ev of ['pointerup', 'pointerleave', 'pointercancel']) sosBtn.addEventListener(ev, () => { clearInterval(holdT); if (S.sos.hold) { S.sos.hold = 0; renderSos(); } });
+sosBtn.addEventListener('contextmenu', e => e.preventDefault());
+
+async function openSos() {
+  try { navigator.vibrate && navigator.vibrate(80); } catch (e) { /* 不支援震動 */ }
+  S.sos.type = null; S.sos.police = null; S.sos.pos = mePos();
+  S.panel = 'sos'; renderOverlay();
+  if (!S.sos.pos) { try { S.sos.pos = await getPosition(); S.gps = S.sos.pos; drawMe(); } catch (e) { S.sos.pos = S.from ? [S.from.lon, S.from.lat] : null; } }
+  if (S.sos.pos) {
+    try { S.sos.police = (await api('/safe-spots', { lat: S.sos.pos[1], lon: S.sos.pos[0], radius_m: 2000, kind: 'police', limit: 1 }))[0] || null; }
+    catch (e) { S.sos.police = null; }
+  }
+  if (S.panel === 'sos') renderOverlay();
+}
+function sosText() {
+  const type = S.sos.type ? `（${S.sos.type}）` : '';
+  return `【SafeWalk 緊急求救】我需要幫忙${type}！我的位置：${S.sos.pos ? mapLink(S.sos.pos) : '無法取得'}`;
+}
+
+/* ---------- 動作 ---------- */
+const A = {
+  openEdit, back: () => { S.panel = null; S.picking = null; render(); },
+  clearTrip: () => { S.to = null; S.routes = null; S.view = 'home'; S.error = ''; S.spots = []; S.hotspots = []; render(); drawMap(false); },
+  swapTrip: () => { [S.from, S.to] = [S.to, S.from]; if (S.from && S.to) loadRoutes(); else render(); },
+  focus: f => { S.edit.field = f; renderEditFocus(); searchPlaces(); },
+  pick: i => choosePlace(S.edit.field, i >= 100 ? P.recent[i - 100] : S.edit.results[i]),
+  myLoc: () => pickMyLocation(S.edit.field),
+  home: () => { if (P.home) return choosePlace(S.edit.field, P.home); S.edit.homeFor = S.edit.field; S.picking = 'home'; S.panel = null; render(); },
+  mapPick: () => { S.picking = S.edit.field; S.panel = null; render(); },
+  swapEdit: () => { const e = S.edit; [e.from, e.to, e.fromSel, e.toSel] = [e.to, e.from, e.toSel, e.fromSel]; if (e.fromSel && e.toSel) choosePlace(e.field, e[e.field + 'Sel']); else renderOverlay(); },
+  // 從設定頁設定「家」就回設定頁，其餘回到行程編輯頁
+  cancelPick: () => { const f = S.picking; S.picking = null; S.panel = f === 'home' && !S.edit.homeFor ? 'settings' : 'edit'; S.edit.homeFor = null; render(); },
+  tab: m => selectMode(m),
+  toggleSheet: () => { S.sheetMin = !S.sheetMin; renderSheet(); },
+  departNow: () => { S.depart = null; loadRoutes(); },
+  departAt: () => { const d = new Date(Date.now() + 15 * 60000); S.depart = hhmm(d); loadRoutes(); },
+  start: () => { if (S.routes) startNav(S.routes[S.mode], S.mode, S.to); },
+  shareTrip: () => shareText(tripText()),
+  simulate: () => { if (S.nav) startSim(); },
+  endNav, finish: endNav,
+  toggleVoice: () => { if (P.voice) try { speechSynthesis.cancel(); } catch (e) { /* noop */ } P.voice = !P.voice; savePrefs(); renderSheet(); },
+  openLayers: () => { S.panel = 'layers'; S.spot = null; renderOverlay(); },
+  close: () => { S.panel = null; S.spot = null; S.contactEdit = null; render(); },
+  layerOn: () => { S.layerOn = !S.layerOn; renderOverlay(); drawMap(); renderFabs(); },
+  nearOnly: () => { if (S.layerOn) { S.nearOnly = !S.nearOnly; renderOverlay(); drawMap(); } },
+  closeSpot: () => { S.spot = null; renderOverlay(); },
+  closePin: () => { clearPin(); renderOverlay(); },
+  pinHome: () => {
+    const p = S.pin;
+    P.home = { name: '家', glyph: '家', addr: p.name === '地圖上選的位置' ? '自訂的家' : p.name, lon: p.lon, lat: p.lat, kind: 'home' };
+    savePrefs(); clearPin(); toast('已設為家：' + P.home.addr);
+  },
+  // 前往：從目前定位出發規劃路線；沒有定位就改從家出發，兩者都沒有就請使用者選起點
+  pinGo: async () => {
+    const dest = { ...S.pin }; clearPin();
+    S.to = dest; S.panel = null; renderOverlay();
+    try { S.from = await myLocationPlace(); }
+    catch (err) {
+      if (P.home) { S.from = P.home; toast(err.message + '，改從家出發'); }
+      else { S.from = null; render(); openEdit('from'); S.edit.msg = err.message + '。請選擇起點。'; return renderEditList(); }
+    }
+    if (dest.kind && dest.kind !== 'point') rememberRecent(dest);
+    S.mode = 'friendly'; loadRoutes();
+  },
+  goSpot: async () => {
+    const s = spotDistances().find(x => x.id === S.spot); if (!s) return;
+    const p = mePos() || (S.from && [S.from.lon, S.from.lat]);
+    if (!p) return toast('需要先取得你的位置');
+    S.spot = null; renderOverlay();
+    try {
+      const res = await api('/routes', { from_lat: p[1], from_lon: p[0], to_lat: s.lat, to_lon: s.lon, night: S.night });
+      startNav(res.routes.find(x => x.mode === 'friendly') || res.routes[0], 'spot', { name: s.name, lon: s.lon, lat: s.lat, fence: null });
+    } catch (e) { toast('無法規劃前往據點的路線：' + e.message); }
+  },
+  locate: async () => {
+    try {
+      const p = await getPosition(); S.gps = p; drawMe();
+      map.setView([p[1], p[0]], Math.max(map.getZoom(), 16));
+      if (!inTaipei(p)) toast('目前位置不在臺北市；路線資料目前只涵蓋臺北市');
+    } catch (e) { toast(e.message); }
+  },
+  openSettings: () => { S.panel = 'settings'; renderOverlay(); },
+  pref: k => { P[k] = !P[k]; savePrefs(); renderOverlay(); },
+  setHome: () => { S.edit.homeFor = null; S.picking = 'home'; S.panel = null; render(); },
+  clearHome: () => { P.home = null; savePrefs(); renderOverlay(); },
+  editContact: id => { const c = P.contacts.find(x => x.id === id); S.contactEdit = c ? { ...c, err: '', del: false } : { id: null, name: '', phone: '', err: '', del: false }; renderOverlay(); },
+  saveContact: () => {
+    const e = S.contactEdit, name = e.name.trim(), digits = e.phone.replace(/\D/g, '');
+    if (!name) { e.err = '請輸入稱呼'; return renderOverlay(); }
+    if (!/^09\d{8}$/.test(digits)) { e.err = '請輸入 10 碼手機號碼，例如 0912-345-678'; return renderOverlay(); }
+    const phone = digits.replace(/^(\d{4})(\d{3})(\d{3})$/, '$1-$2-$3');
+    if (e.id) Object.assign(P.contacts.find(x => x.id === e.id), { name, phone });
+    else P.contacts.push({ id: 'c' + Date.now(), name, phone });
+    savePrefs(); S.contactEdit = null; renderOverlay();
+  },
+  delContact: () => { const e = S.contactEdit; if (!e.del) { e.del = true; return renderOverlay(); } P.contacts = P.contacts.filter(x => x.id !== e.id); savePrefs(); S.contactEdit = null; renderOverlay(); },
+  closeContact: () => { S.contactEdit = null; renderOverlay(); },
+  sosType: t => { S.sos.type = S.sos.type === t ? null : t; renderOverlay(); },
+  sosShare: () => shareText(sosText()),
+  sosClose: () => { S.panel = null; render(); },
+  arrivedShare: () => shareText(`我已經平安抵達${S.nav.dest.name}了（${S.nav.arrivedAt}）。`),
+};
+window.A = A;
+document.addEventListener('click', e => {
+  const el = e.target.closest('[data-act]');
+  if (!el) return;
+  const arg = el.dataset.arg;
+  A[el.dataset.act](arg !== undefined && /^-?\d+$/.test(arg) ? +arg : arg);
+});
+document.addEventListener('input', e => {
+  const k = e.target.dataset.input;
+  if (!k) return;
+  if (k === 'from' || k === 'to') { S.edit[k] = e.target.value; S.edit[k + 'Sel'] = null; S.edit.field = k; searchPlaces(); }
+  if (k === 'cName') S.contactEdit.name = e.target.value;
+  if (k === 'cPhone') S.contactEdit.phone = e.target.value;
+  if (k === 'departTime' && e.target.value) { S.depart = e.target.value; loadRoutes(); }
+});
+document.addEventListener('focusin', e => { const k = e.target.dataset.input; if (k === 'from' || k === 'to') A.focus(k); });
+
+/* ---------- 畫面 ---------- */
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const svg = (paths, size = 18) => `<svg class="icon" width="${size}" height="${size}" viewBox="0 0 24 24">${paths}</svg>`;
+const ICON = {
+  nav: '<polygon points="3 11 22 2 13 21 11 13 3 11"/>',
+  share: '<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/>',
+  back: '<path d="m15 18-6-6 6-6"/>', close: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+  search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
+  phone: '<path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z"/>',
+  swap: '<path d="m21 16-4 4-4-4"/><path d="M17 20V4"/><path d="m3 8 4-4 4 4"/><path d="M7 4v16"/>',
+  edit: '<path d="M21.17 6.81a1 1 0 0 0-3.99-3.99L3.84 16.17a2 2 0 0 0-.5.83l-1.32 4.35a.5.5 0 0 0 .62.62l4.35-1.32a2 2 0 0 0 .83-.5z"/><path d="m15 5 4 4"/>',
+  speaker: '<path d="M11 4.7a.7.7 0 0 0-1.2-.5L6.4 7.6A1.4 1.4 0 0 1 5.4 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.4a1.4 1.4 0 0 1 1 .4l3.4 3.4a.7.7 0 0 0 1.2-.5z"/>',
+  check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
+  msg: '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
+};
+const toggleHtml = (on, act, arg) => `<button class="toggle ${on ? 'on' : ''}" data-act="${act}" ${arg ? `data-arg="${arg}"` : ''}></button>`;
+function sheetHeight() { const sh = $('sheet'); return sh.childElementCount ? sh.offsetHeight : 0; }
+let toastT = null;
+function toast(text) { S.toast = text; clearTimeout(toastT); toastT = setTimeout(() => { S.toast = null; renderOverlay(); }, 3200); renderOverlay(); }
+
+function render() { renderTop(); renderSheet(); renderOverlay(); renderSos(); renderFabs(); }
+
+function renderTop() {
+  const t = $('top');
+  if (S.picking) {
+    const what = S.picking === 'home' ? '家的位置' : S.picking === 'from' ? '起點' : '終點';
+    t.innerHTML = `<div class="notice"><span>在地圖上點選${what}</span><button data-act="cancelPick">取消</button></div>`;
+  } else if (S.view === 'nav' && S.nav) {
+    const n = S.nav, turn = nextTurn(), ar = ARROW[turn ? turn.action : 'up'];
+    const d = turn ? Math.max(0, Math.round((turn.start_m - n.pos) / 10) * 10) : Math.round((n.total - n.pos) / 10) * 10;
+    const instr = turn ? turn.instruction.split('，')[0] : '直走抵達' + n.dest.name;
+    t.innerHTML = `<div class="navcard">
+        <div class="arrow"><svg width="36" height="36" viewBox="0 0 24 24"><path d="${ar[0]}"/><path d="${ar[1]}"/></svg></div>
+        <div style="min-width:0"><div class="dist">${d} 公尺</div><div class="instr">${esc(instr)}</div></div></div>
+      ${n.caption ? `<div class="caption ${n.warn ? 'warn' : ''}"><span style="color:${STEEL};line-height:0">${svg(ICON.speaker + '<path d="M16 9a5 5 0 0 1 0 6"/>', 20)}</span><div>${esc(n.caption)}</div></div>` : ''}`;
+  } else if (!S.to) {
+    t.innerHTML = `<div class="panel searchbar">
+        <button style="display:flex;align-items:center;gap:10px;flex:1;min-width:0;height:100%" data-act="openEdit" data-arg="to">
+          <span style="color:${STEEL}">${svg(ICON.search, 20)}</span><span class="ph">要去哪裡？學校、地址、地點</span></button>
+        <button class="avatar" data-act="openSettings" title="設定">安</button></div>`;
+  } else {
+    t.innerHTML = `<div class="panel trip">
+        <div class="side"><button class="ibtn" style="border:0" data-act="clearTrip" title="返回">${svg(ICON.back, 20)}</button></div>
+        <div class="rows">
+          <button class="r" data-act="openEdit" data-arg="from"><span class="dot"></span><span class="ellip" style="color:${S.from ? STEEL : 'var(--color-neutral-600)'}">${esc(S.from ? S.from.name : '選擇起點')}</span></button>
+          <button class="r to" data-act="openEdit" data-arg="to"><span class="sq"></span><span class="ellip">${esc(S.to.name)}</span></button>
+        </div>
+        <div class="side"><button class="ibtn" style="border:0" data-act="swapTrip" title="交換起訖點">${svg(ICON.swap, 20)}</button></div>
+      </div>`;
+  }
+  renderFabs();
+}
+
+function renderFabs() {
+  $('layerBtn').classList.toggle('off', !S.layerOn);
+  $('fabs').style.top = wide() ? '16px' : ($('top').offsetTop + $('top').offsetHeight + 10) + 'px';
+}
+
+function renderSheet() {
+  const sh = $('sheet');
+  if (S.picking) { sh.innerHTML = ''; }
+  else if (S.view === 'nav' && S.nav) {
+    const n = S.nav, label = STYLE[n.key] ? n.route.label + '路線' : '前往安心據點';
+    const gps = { ok: ['on', '依 GPS 即時導航'], sim: ['on', '模擬步行中（測試用）'], waiting: ['', '正在取得 GPS 定位…'],
+      denied: ['', '沒有定位權限，無法即時導航'], unavailable: ['', '暫時收不到 GPS 訊號'] }[n.gps];
+    sh.innerHTML = `
+      <div class="navstat">
+        <div><div class="big" id="navRemain" style="font-size:30px;color:${(STYLE[n.key] || STYLE.friendly).text}">${remainMin()} 分鐘</div>
+        <div class="sub"><span id="navMeters">${Math.round((n.total - n.pos) / 10) * 10}</span> 公尺 · <span id="navEta">${eta(remainMin())}</span> 抵達 · ${esc(label)}</div></div>
+        <button class="iconbtn ${P.voice ? 'on' : ''}" data-act="toggleVoice" title="語音">${svg(ICON.speaker + (P.voice ? '<path d="M16 9a5 5 0 0 1 0 6"/><path d="M19.4 18.4a9 9 0 0 0 0-12.8"/>' : '<path d="m22 9-6 6"/><path d="m16 9 6 6"/>'), 22)}</button>
+      </div>
+      <div class="gpsstate"><i class="${gps[0]}"></i>${gps[1]}${n.gps !== 'ok' && n.gps !== 'sim' ? '<button data-act="simulate">模擬步行</button>' : ''}</div>
+      <div class="btns"><button class="ghost" style="flex:1" data-act="shareTrip">${svg(ICON.share)}傳給家人</button><button class="ghost" style="flex:1" data-act="endNav">結束導航</button></div>`;
+  } else if (S.view === 'routes') {
+    sh.innerHTML = `<button class="grab" data-act="toggleSheet" title="展開／收合"></button>` + routesSheet();
+  } else {
+    sh.innerHTML = `<div class="grab"></div>
+      <div class="t2">要去哪裡？</div>
+      <div class="hint">輸入臺北市的學校、地址或地點，SafeWalk 會比較「最快」「平衡」「通學友善」三種步行路線，並說明每條路線避開了哪些危險。</div>
+      <div class="btns"><button class="primary" data-act="openEdit" data-arg="to">${svg(ICON.search)}搜尋目的地</button></div>`;
+  }
+  requestAnimationFrame(() => { $('sos').style.bottom = (wide() ? 24 : sheetHeight() + 14) + 'px'; });
+}
+function updateNavSheet() {
+  const n = S.nav;
+  if (!$('navRemain')) return renderSheet();
+  $('navRemain').textContent = remainMin() + ' 分鐘';
+  $('navMeters').textContent = Math.round((n.total - n.pos) / 10) * 10;
+  $('navEta').textContent = eta(remainMin());
+}
+function routesSheet() {
+  const depart = `<div class="depart"><span class="sub">出發</span>
+      <div class="segbar"><button class="${S.depart ? '' : 'on'}" data-act="departNow">現在</button><button class="${S.depart ? 'on' : ''}" data-act="departAt">指定時間</button></div>
+      ${S.depart ? `<input class="timein" type="time" data-input="departTime" value="${S.depart}">` : ''}</div>`;
+  if (S.loading) return depart + `<div class="loading">正在計算三種路線…</div>`;
+  if (S.error) return depart + `<div class="err">${esc(S.error)}</div><button class="ghost full" data-act="openEdit" data-arg="to">重新選擇地點</button>`;
+  if (!S.routes) return '';
+  const r = S.routes[S.mode], st = STYLE[S.mode];
+  const tabs = ORDER.map(m => `<button class="${m === S.mode ? 'on' : ''}" style="border-bottom-color:${m === S.mode ? STYLE[m].stroke : 'transparent'}" data-act="tab" data-arg="${m}">
+      <span class="nm" style="color:${STYLE[m].text}">${S.routes[m].label}</span><span class="mn">${Math.round(S.routes[m].minutes)}<small> 分鐘</small></span></button>`).join('');
+  const start = `<div class="btns"><button class="primary" data-act="start">${svg(ICON.nav)}開始導航</button>
+      <button class="ghost" data-act="shareTrip">${svg(ICON.share)}分享</button></div>`;
+  if (S.sheetMin) return `<div class="tabs">${tabs}</div>` + start;
+  const spots = (r.stores || []).length + (r.police || []).length;
+  const metrics = [['事故熱點', r.hotspots, r.hotspots ? RED : ''], ['路燈', r.streetlights], ['監視器', r.cctv], ['安心據點', spots]]
+    .map(([k, v, c]) => `<div><b style="color:${c || 'inherit'}">${v}</b><span>${k}</span></div>`).join('');
+  return depart + `<div class="tabs">${tabs}</div>
+    <div class="row">
+      <div><div class="big">${Math.round(r.minutes)} 分鐘 <span style="font-family:var(--cjk);font-size:13px;font-weight:400;color:var(--color-neutral-700)">步行 ${(r.length_m / 1000).toFixed(1)} 公里</span></div>
+      <div class="sub">${eta(r.minutes)} 抵達 · 適合${st.fit}<span class="badge ${S.night ? 'night' : ''}">${S.night ? '夜間' : '日間'}</span></div></div>
+      <div class="score"><span class="k">安全指數</span><span class="big" style="color:${st.text}">${r.safety_score}</span></div>
+    </div>
+    <div class="explain">${esc(r.explanation)}</div>
+    <div class="metrics">${metrics}</div>` + start;
+}
+
+function renderSos() {
+  const h = S.sos.hold;
+  $('sos').classList.toggle('holding', h > 0);
+  sosBtn.style.background = h > 0 ? `conic-gradient(#fff ${h * 360}deg, oklch(0.82 0.07 27) 0)` : '#fff';
+  $('sosHint').textContent = h > 0 ? `繼續按住 ${Math.ceil(3 - h * 3)} 秒` : '長按 3 秒';
+}
+
+function renderOverlay() {
+  let html = '';
+  if (S.toast) html += `<div class="toast">${esc(S.toast)}</div>`;
+
+  if (S.pin && !S.panel) {
+    html += `<div class="popup">
+      <div style="display:flex;justify-content:space-between;gap:8px"><div class="nm">${esc(S.pin.name)}</div><button data-act="closePin" style="color:var(--color-neutral-600);line-height:0">${svg(ICON.close, 18)}</button></div>
+      <div class="sub small">${esc(S.pin.addr || '')}</div>
+      <div class="grid2"><button class="call" data-act="pinHome">${svg('<path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/>', 16)}設為家</button><button class="go" data-act="pinGo">${svg(ICON.nav, 16)}前往</button></div>
+    </div>`;
+  }
+  const sp = S.spot && spotDistances().find(s => s.id === S.spot);
+  if (sp) {
+    const tel = sp.phone ? sp.phone.replace(/[^\d#]/g, '') : '';
+    html += `<div class="popup">
+      <div style="display:flex;justify-content:space-between;gap:8px"><div class="nm">${esc(sp.name)}</div><button data-act="closeSpot" style="color:var(--color-neutral-600);line-height:0">${svg(ICON.close, 18)}</button></div>
+      <div class="sub small">${sp.kind === 'police' ? '警察局／派出所' : '便利商店'} · 24 小時 · 距路線約 ${sp.toRoute} 公尺${sp.phone ? ' · ' + esc(sp.phone) : ''}</div>
+      <div class="grid2"><a class="call ${tel ? '' : 'dis'}" href="tel:${tel}">${svg(ICON.phone, 16)}撥打電話</a><button class="go" data-act="goSpot">${svg(ICON.nav, 16)}導航前往</button></div>
+    </div>`;
+  }
+
+  if (S.panel === 'layers') {
+    html += `<div class="scrim" data-act="close"></div><div class="bottom">
+      <div class="grab"></div>
+      <div style="display:flex;justify-content:space-between;align-items:center"><div class="t2" style="font-size:22px">地圖圖層</div><button data-act="close" style="font-size:14px;font-weight:700;color:${STEEL}">完成</button></div>
+      <div style="display:flex;align-items:center;gap:12px"><div style="flex:1"><div style="font-size:15px;font-weight:700">安心據點</div><div class="sub small">在地圖上標示可以進去求助的地方</div></div>${toggleHtml(S.layerOn, 'layerOn')}</div>
+      <div class="legend" style="opacity:${S.layerOn ? 1 : .35}">
+        <div><span class="m-spot police">警</span>警察局／派出所</div><div><span class="m-spot store">店</span>24 小時超商</div>
+        <div><span class="m-hot" style="margin:0 9px"><span><b>!</b></span></span>&nbsp;事故熱點</div><div><span style="width:26px;height:14px;background:#e0e6ee;border:1px dashed #94bce3;flex:none"></span>校園範圍</div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;opacity:${S.layerOn ? 1 : .35}"><button class="chip ${S.nearOnly ? 'on' : ''}" data-act="nearOnly">只顯示路線 100 公尺內</button></div>
+      <div class="sub small">目前顯示 ${visibleSpots().length} 個據點 · 資料：臺北市警察局、經濟部超商登記（門牌定位）</div>
+    </div>`;
+  }
+
+  if (S.panel === 'sos') {
+    const police = S.sos.police, ptel = police && police.phone ? police.phone.replace(/[^\d#]/g, '') : '';
+    html += `<div class="scrim red"></div><div class="bottom sos">
+      <div class="t2" style="font-size:26px">需要幫忙嗎？</div>
+      <div class="body">先到附近的超商或派出所，或直接撥打電話。</div>
+      <div class="calls"><a href="tel:110" style="background:#1d2d3d"><b>110</b><span>報警</span></a><a href="tel:119" style="background:oklch(0.52 0.19 27)"><b>119</b><span>救護／消防</span></a></div>
+      <div style="display:flex;flex-direction:column;gap:8px">
+        <div style="font-size:13px;font-weight:700">發生什麼事？<span style="font-weight:400;color:var(--color-neutral-600)">（可略過）</span></div>
+        <div class="sostypes">${['被跟蹤', '受傷', '迷路'].map(t => `<button class="${S.sos.type === t ? 'on' : ''}" data-act="sosType" data-arg="${t}">${t}</button>`).join('')}</div>
+      </div>
+      <button class="fill red" data-act="sosShare">${svg(ICON.msg, 20)}把我的位置傳給${P.contacts.length ? esc(P.contacts.map(c => c.name).join('、')) : '家人'}</button>
+      ${P.contacts.length ? '' : '<div class="note">還沒有設定緊急聯絡人，會改用手機的分享功能。可以到設定新增家人電話。</div>'}
+      ${police ? `<div class="note" style="display:flex;justify-content:space-between;align-items:center;gap:10px"><span>最近的派出所：<b>${esc(police.name)}</b>（約 ${police.distance_m} 公尺）</span>${ptel ? `<a href="tel:${ptel}" style="color:${STEEL};font-weight:700;white-space:nowrap">撥打</a>` : ''}</div>` : ''}
+      <button class="ghost full" data-act="sosClose">關閉</button>
+    </div>`;
+  }
+
+  if (S.arrived && S.nav) {
+    const d = S.nav.dest;
+    html += `<div class="scrim"></div><div class="center"><div class="modal c">
+      <div class="check" style="width:56px;height:56px">${svg(ICON.check, 30)}</div>
+      <div class="t2" style="font-size:26px;margin-top:6px">已抵達${esc(d.name)}</div>
+      <div class="body">${S.nav.arrivedAt} ${S.nav.viaFence ? '進入校園範圍' : '抵達目的地'}。要告訴家人你平安到了嗎？</div>
+      <button class="fill" data-act="arrivedShare">${svg(ICON.msg, 20)}傳訊息給家人</button>
+      <button class="ghost full" data-act="finish">完成</button>
+    </div></div>`;
+  }
+
+  if (S.panel === 'edit') html += editHtml();
+  if (S.panel === 'settings') html += settingsHtml();
+  if (S.contactEdit) html += contactHtml();
+  $('overlay').innerHTML = html;
+  if (S.panel === 'edit') { renderEditList(); renderEditFocus(); }
+}
+
+function editHtml() {
+  const e = S.edit;
+  return `<div class="page">
+    <div class="pagehead"><button class="ibtn" data-act="back">${svg(ICON.back, 20)}</button><div class="t2" style="font-size:24px">規劃路線</div></div>
+    <div class="od box">
+      <div class="rail"><span class="dot"></span><i></i><span class="sq"></span></div>
+      <div class="fields">
+        <input class="input" id="inFrom" data-input="from" value="${esc(e.from)}" placeholder="起點：地址、地點或我的位置" autocomplete="off">
+        <input class="input" id="inTo" data-input="to" value="${esc(e.to)}" placeholder="目的地：學校、地址、捷運站…" autocomplete="off">
+      </div>
+      <button class="ibtn" style="align-self:center" data-act="swapEdit" title="交換起訖點">${svg(ICON.swap, 20)}</button>
+    </div>
+    <div class="quick">
+      <button class="chip" data-act="myLoc"><b>定</b>我的位置</button>
+      <button class="chip" data-act="home"><b>家</b>${P.home ? '家' : '設定家的位置'}</button>
+      <button class="chip" data-act="mapPick"><b>點</b>在地圖上選</button>
+    </div>
+    <div id="editList"></div>
+  </div>`;
+}
+function renderEditFocus() {
+  const f = S.edit.field;
+  $('inFrom') && $('inFrom').classList.toggle('focus', f === 'from');
+  $('inTo') && $('inTo').classList.toggle('focus', f === 'to');
+}
+function renderEditList() {
+  const el = $('editList'); if (!el) return;
+  const e = S.edit, q = (e[e.field] || '').trim();
+  let html = e.msg ? `<div class="note" style="margin-bottom:10px">${esc(e.msg)}</div>` : '';
+  if (q && !e[e.field + 'Sel']) {
+    const outside = outsideTaipei(q, e.results.length > 0);
+    if (outside) html += `<div class="err" style="margin-bottom:10px">「${esc(outside)}」不在臺北市。SafeWalk 目前只有臺北市的路網與安全資料，請輸入臺北市內的地點。</div>`;
+    html += e.results.length
+      ? `<div class="listtitle">搜尋結果</div>` + e.results.map((p, i) => placeRow(p, i)).join('')
+      : outside ? '' : `<div class="note" style="text-align:center;border-style:dashed">找不到「${esc(q)}」。可以試試地址（例如：松江路170巷）、學校、捷運站或地標名稱，或直接在地圖上點選。</div>`;
+  } else if (P.recent.length) {
+    html += `<div class="listtitle">最近去過</div>` + P.recent.map((p, i) => placeRow(p, 100 + i)).join('');
+  } else {
+    html += `<div class="hint">可以輸入臺北市的地址（寫到路、巷或門牌號碼都可以）、學校、捷運站、公園、商店等地點，也可以用目前位置、家，或直接在地圖上點選。</div>`;
+  }
+  el.innerHTML = html;
+}
+const placeRow = (p, i) => `<button class="place" data-act="pick" data-arg="${i}"><span class="g">${esc(p.glyph)}</span>
+  <span style="flex:1;min-width:0;display:flex;flex-direction:column"><span class="nm">${esc(p.name)}</span><span class="ad ellip">${esc(p.addr)}</span></span></button>`;
+
+function settingsHtml() {
+  const row = (title, desc, key) => `<div class="opt"><span class="tx"><b>${title}</b><span>${desc}</span></span>${toggleHtml(P[key], 'pref', key)}</div>`;
+  return `<div class="page" style="gap:20px">
+    <div class="pagehead"><button class="ibtn" data-act="close">${svg(ICON.back, 20)}</button><div class="t2" style="font-size:24px">設定</div></div>
+    <div style="display:flex;flex-direction:column;gap:8px"><div class="section-k">緊急聯絡人</div><div class="box">
+      ${P.contacts.map(c => `<div class="contact"><span class="ini">${esc(c.name.slice(0, 1))}</span>
+        <span style="flex:1;min-width:0;display:flex;flex-direction:column"><b class="ellip" style="font-size:15px">${esc(c.name)}</b><span class="sub small">${esc(c.phone)}</span></span>
+        <button data-act="editContact" data-arg="${c.id}" class="ibtn" style="border:0">${svg(ICON.edit)}</button></div>`).join('')}
+      <button class="opt" data-act="editContact" data-arg="new" style="color:${STEEL};font-weight:700;font-size:14px"><span class="ini" style="background:none;border:1px dashed var(--color-accent-500);font-weight:400;font-size:18px">+</span>新增聯絡人</button>
+    </div><div class="sub small">分享行程與求救時，會用手機的簡訊傳給這些人。</div></div>
+    <div style="display:flex;flex-direction:column;gap:8px"><div class="section-k">常用地點</div><div class="box">
+      <div class="opt"><span class="tx"><b>家</b><span>${P.home ? '已設定' : '尚未設定'}</span></span>
+        <button class="chip" data-act="setHome">${P.home ? '重新設定' : '在地圖上設定'}</button>${P.home ? '<button class="chip" data-act="clearHome">清除</button>' : ''}</div>
+    </div></div>
+    <div style="display:flex;flex-direction:column;gap:8px"><div class="section-k">導航</div><div class="box">
+      ${row('語音提示', '轉彎方向、事故熱點與前方路況，不用一直看手機', 'voice')}
+      ${row('安心據點提醒', '經過超商、派出所前主動提醒', 'remind')}
+    </div></div>
+    <div class="sub small" style="line-height:1.6">聯絡人與常用地點只存在這支手機上，不會上傳。</div>
+  </div>`;
+}
+function contactHtml() {
+  const e = S.contactEdit;
+  return `<div class="scrim" style="z-index:860" data-act="closeContact"></div><div class="bottom" style="z-index:870">
+    <div class="t2">${e.id ? '編輯聯絡人' : '新增聯絡人'}</div>
+    <div><div class="sub small" style="margin-bottom:4px">稱呼</div><input class="input" data-input="cName" value="${esc(e.name)}" placeholder="例如：媽媽、阿嬤、安親班老師"></div>
+    <div><div class="sub small" style="margin-bottom:4px">手機號碼</div><input class="input" data-input="cPhone" value="${esc(e.phone)}" placeholder="09xx-xxx-xxx" inputmode="tel"></div>
+    ${e.err ? `<div style="font-size:13px;color:oklch(0.48 0.18 27)">${esc(e.err)}</div>` : ''}
+    <button class="fill" data-act="saveContact">儲存</button>
+    <div style="display:flex;gap:8px"><button class="ghost" style="flex:1;height:44px" data-act="closeContact">取消</button>
+      ${e.id ? `<button class="ghost" style="flex:1;height:44px;border-color:var(--red);${e.del ? 'background:oklch(0.52 0.19 27);color:#fff' : 'color:oklch(0.48 0.18 27)'}" data-act="delContact">${e.del ? '確定刪除？' : '刪除'}</button>` : ''}</div>
+  </div>`;
+}
+
+addEventListener('resize', () => { renderFabs(); renderSheet(); });
+
+/* ---------- 啟動：有定位就以目前位置為起點，否則用「家」 ---------- */
+(async function init() {
+  if (P.home) S.from = P.home;
+  render();
+  try { const me = await myLocationPlace(); S.from = me; map.setView([me.lat, me.lon], 16); }
+  catch (e) { if (S.from) drawMap(true); }
+  render();
+})();

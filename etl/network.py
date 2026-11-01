@@ -35,13 +35,20 @@ HOTSPOT_CELL = 40
 HOTSPOT_MIN = 6
 A1_WEIGHT = 5
 
-# 道路等級 → 與車流的暴露程度（0 = 行人專用）
+# 道路等級 → 與車流的暴露程度（0 = 行人專用）。數值是初版估計，參考各等級每公里事故密度微調：
+# tertiary 的事故密度（71.8）接近 primary（77.4），調高到 0.7；trunk 多為高架或快速道路，地面行人少（27.1），調為 0.9
 TRAFFIC_EXPOSURE = {
     "footway": 0.0, "pedestrian": 0.0, "path": 0.0, "steps": 0.0, "corridor": 0.0, "track": 0.1,
     "living_street": 0.2, "service": 0.3, "residential": 0.3, "unclassified": 0.4,
-    "tertiary": 0.6, "tertiary_link": 0.6, "secondary": 0.8, "secondary_link": 0.8,
-    "primary": 1.0, "primary_link": 1.0, "trunk": 1.0, "trunk_link": 1.0,
+    "tertiary": 0.7, "tertiary_link": 0.7, "secondary": 0.8, "secondary_link": 0.8,
+    "primary": 1.0, "primary_link": 1.0, "trunk": 0.9, "trunk_link": 0.9,
 }
+# footway 細分：穿越道取所跨越道路的暴露值、且不算有人行空間；人行道取旁邊道路暴露值的一半
+CROSSING_FALLBACK = 0.6      # 找不到跨越的道路時
+SIDEWALK_FACTOR = 0.5
+SIDEWALK_ROAD_RADIUS = 15    # 人行道旁的道路搜尋距離
+# OSM 預設只保留少數標籤；這三個是判斷人行空間與穿越道所需
+EXTRA_WAY_TAGS = ["footway", "crossing", "sidewalk"]
 MAJOR_ROADS = {"tertiary", "secondary", "primary", "trunk"}
 PEDESTRIAN_ONLY = {"footway", "pedestrian", "path", "steps", "corridor"}
 
@@ -53,6 +60,7 @@ def first(v):
 
 def load_graph():
     path = CACHE / "taipei_walk.graphml"
+    ox.settings.useful_tags_way = list(dict.fromkeys(ox.settings.useful_tags_way + EXTRA_WAY_TAGS))
     if path.exists():
         G = ox.load_graphml(path)
     else:
@@ -107,12 +115,30 @@ def build():
     e["length_m"] = edges.length.round(1)
     e["traffic_exposure"] = e["highway"].map(TRAFFIC_EXPOSURE).fillna(0.3)
     e["pedestrian_only"] = e["highway"].isin(PEDESTRIAN_ONLY)
+    footway = edges.get("footway", pd.Series(index=edges.index)).map(first)
+    crossing_tag = edges.get("crossing", pd.Series(index=edges.index)).map(first)
+    is_crossing = footway.eq("crossing") | e["highway"].eq("crossing")
+    is_sidewalk = footway.eq("sidewalk")
+    e["footway"] = footway.where(is_crossing | is_sidewalk)
+
+    roads = edges[~e["pedestrian_only"] & ~is_crossing]
+    road_exposure = e.loc[roads.index, "traffic_exposure"]
+    # 穿越道：跨越的道路中暴露值最高者
+    cr = gpd.sjoin(edges.loc[is_crossing, ["geometry"]], roads[["geometry"]].assign(x=road_exposure), predicate="intersects")
+    e.loc[is_crossing, "traffic_exposure"] = cr.groupby(level=0)["x"].max().reindex(edges.index[is_crossing]).fillna(CROSSING_FALLBACK)
+    e.loc[is_crossing, "pedestrian_only"] = False
+    # 人行道：最近道路暴露值的一半（再由人行空間覆蓋打折）
+    sw = gpd.sjoin_nearest(edges.loc[is_sidewalk, ["geometry"]], roads[["geometry"]].assign(x=road_exposure),
+                           max_distance=SIDEWALK_ROAD_RADIUS)
+    sw = sw[~sw.index.duplicated()]
+    e.loc[sw.index, "traffic_exposure"] = sw["x"] * SIDEWALK_FACTOR
 
     # 人行空間：交工處標線型人行道、OSM sidewalk 標記、或本身就是行人專用路
     painted = covered_fraction(edges, layer("sidewalks"), SIDEWALK_RADIUS)
     osm_sidewalk = edges.get("sidewalk", pd.Series(index=edges.index)).map(first) \
         .isin(["both", "left", "right", "separate", "yes"])
     e["sidewalk_cover"] = np.maximum(painted, (osm_sidewalk | e["pedestrian_only"]).astype(float)).round(2)
+    e.loc[is_crossing, "sidewalk_cover"] = 0.0  # 穿越道就是走在車道上
 
     acc = layer("accidents")
     acc["w"] = np.where(acc["severity"] == 1, A1_WEIGHT, 1)
@@ -144,6 +170,9 @@ def build():
     # 路段兩端的危險穿越數，攤到路段上（每個端點算 0.5，進出各分一半）
     unsafe = n["unsafe_crossing"].astype(float) * 0.5
     e["unsafe_crossing"] = e["source"].map(unsafe).fillna(0) + e["target"].map(unsafe).fillna(0)
+    # OSM 標明沒有標線（crossing=unmarked）且跨越大路的穿越道，本身就算一次危險穿越
+    unmarked = is_crossing & crossing_tag.eq("unmarked") & e["traffic_exposure"].ge(TRAFFIC_EXPOSURE["tertiary"])
+    e.loc[unmarked, "unsafe_crossing"] += 1
 
     edges_out = gpd.GeoDataFrame(e, geometry=edges.geometry.values, crs=TWD97).to_crs(WGS84)
     edges_out.insert(0, "id", np.arange(1, len(edges_out) + 1))
@@ -167,6 +196,10 @@ def main():
     print(f"edges {len(edges):,}、nodes {len(nodes):,}、事故熱點 {len(hotspots):,}")
     cols = ["sidewalk_cover", "accident_w", "hotspot_n", "light_n", "cctv_n", "store_n", "police_n"]
     print(edges[cols].describe(percentiles=[.5, .9, .99]).round(2).to_string())
+    fw = edges["footway"].value_counts()
+    print("穿越道", fw.get("crossing", 0), "人行道", fw.get("sidewalk", 0),
+          "穿越道平均暴露", round(edges.loc[edges["footway"].eq("crossing"), "traffic_exposure"].mean(), 2),
+          "OSM 標示人行道的路段比例", round((edges["sidewalk_cover"] == 1).mean(), 3))
     print("施工路段", edges["construction"].sum(), "婦幼區路段", edges["women_child_zone"].sum(),
           "危險穿越路口", int(nodes["unsafe_crossing"].sum()), "/ 大路口", int(nodes["major"].sum()),
           "（號誌 ", int((nodes["major"] & nodes["signalized"]).sum()), "）")
