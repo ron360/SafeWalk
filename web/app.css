@@ -62,6 +62,9 @@ input { font: inherit; color: inherit; }
 .fab span { font-size: 9px; font-weight: 700; }
 .fab.off { color: #98989b; }
 .fab:hover { background: var(--color-accent-100); }
+#needle { transition: transform .15s linear; }
+#compassBtn.follow { background: var(--color-accent-900); }
+#locBtn.recenter { background: var(--color-accent-900); color: #fff; }
 
 #sos { position: absolute; right: 12px; bottom: 200px; z-index: 700; display: flex; flex-direction: column; align-items: center; gap: 4px; transition: bottom .3s; }
 #sosBtn { width: 62px; height: 62px; border-radius: 50%; background: #fff; padding: 4px; cursor: pointer; touch-action: none; user-select: none; -webkit-user-select: none;
@@ -138,6 +141,11 @@ input { font: inherit; color: inherit; }
 .m-me { position: relative; width: 0; height: 0; }
 .m-me::before { content: ""; position: absolute; left: -9px; top: -9px; width: 18px; height: 18px; border-radius: 50%; background: #749dc4; animation: pulse 1.8s ease-out infinite; }
 .m-me i { position: absolute; left: -9px; top: -9px; width: 18px; height: 18px; border-radius: 50%; background: var(--steel); border: 3px solid #fff; box-shadow: var(--shadow-md); }
+/* 面向：點前方的扇形光束＋點內的小箭頭，以 JS 依方向旋轉 */
+.m-me .hd { position: absolute; left: -26px; top: -52px; width: 52px; height: 52px; transform-origin: 50% 100%; display: none; pointer-events: none;
+  background: radial-gradient(circle at 50% 100%, rgba(65,97,128,.55), rgba(65,97,128,0) 72%); clip-path: polygon(50% 100%, 8% 0, 92% 0); }
+.m-me.has-h .hd { display: block; }
+.m-me.has-h i::after { content: ""; position: absolute; left: 50%; top: 0; transform: translateX(-50%); border-left: 4px solid transparent; border-right: 4px solid transparent; border-bottom: 7px solid #fff; }
 .m-pin { width: 26px; height: 26px; background: var(--red); border: 3px solid #fff; border-radius: 50% 50% 50% 0; transform: translate(-50%, -100%) rotate(-45deg);
   box-shadow: var(--shadow-md); margin-top: -4px; }
 .m-from { width: 14px; height: 14px; border-radius: 50%; background: #fff; border: 4px solid var(--steel); transform: translate(-50%, -50%); box-shadow: var(--shadow-sm); }

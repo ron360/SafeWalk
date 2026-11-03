@@ -45,6 +45,7 @@ const S = {
   sos: { hold: 0, type: null, police: null, pos: null },
   gps: null,  // 最近一次定位 [lon, lat]
   pin: null,  // 在地圖上點選的地點（設為家／前往）
+  follow: 'off',  // 導航時地圖跟隨：heading 朝前進方向、north 北方朝上、off 使用者自行拖動
 };
 
 /* ---------- 幾何工具（公尺，臺北緯度的平面近似） ---------- */
@@ -167,7 +168,9 @@ async function myLocationPlace() {
 }
 
 /* ---------- 地圖 ---------- */
-const map = L.map('map', { zoomControl: false }).setView([25.045, 121.535], 13);
+// leaflet-rotate：兩指旋轉（電腦上按住 Shift 拖曳）；指北針按鈕由我們自己畫
+const map = L.map('map', { zoomControl: false, rotate: true, touchRotate: true, shiftKeyRotate: true, rotateControl: false, bearing: 0 })
+  .setView([25.045, 121.535], 13);
 L.tileLayer(TILES, { attribution: '© OpenStreetMap', maxZoom: 19 }).addTo(map);
 const layers = { pin: L.layerGroup().addTo(map), fence: L.layerGroup().addTo(map), routes: L.layerGroup().addTo(map), hot: L.layerGroup().addTo(map),
   spots: L.layerGroup().addTo(map), labels: L.layerGroup().addTo(map), ends: L.layerGroup().addTo(map), me: L.layerGroup().addTo(map) };
@@ -263,6 +266,7 @@ function drawMap(fit) {
       L.marker([s.lat, s.lon], { icon: icon(`<div class="m-spot ${kind}">${kind === 'police' ? '警' : '店'}</div>`) })
         .on('click', () => { S.spot = s.id; renderOverlay(); }).addTo(layers.spots);
     }
+    if (fit && !S.nav) map.setBearing(0);
     if (fit) map.fitBounds(L.latLngBounds(list.flatMap(([, rr]) => lineOf(rr).map(p => [p[1], p[0]]))), { ...fitPadding(), maxZoom: 17 });
   } else if (fit && (S.from || S.to)) {
     const pts = [S.from, S.to].filter(Boolean).map(p => [p.lat, p.lon]);
@@ -275,8 +279,78 @@ function mePos() { return S.nav ? S.nav.me : S.gps; }
 function drawMe() {
   const p = mePos();
   if (!p) { layers.me.clearLayers(); meMarker = null; return; }
-  if (!meMarker) meMarker = L.marker([p[1], p[0]], { icon: icon('<div class="m-me"><i></i></div>'), interactive: false, zIndexOffset: 1000 }).addTo(layers.me);
+  if (!meMarker) meMarker = L.marker([p[1], p[0]], { icon: icon('<div class="m-me"><span class="hd"></span><i></i></div>'), interactive: false, zIndexOffset: 1000 }).addTo(layers.me);
   else meMarker.setLatLng([p[1], p[0]]);
+  refreshHeading();
+}
+
+/* ---------- 方向：站著用手機指南針，走動時用 GPS 行進方向 ---------- */
+const H = { compass: null, course: null, courseAt: 0, value: null, compassOn: false, last: null };
+const wrap180 = a => ((a % 360) + 540) % 360 - 180;
+const bearingOf = (a, b) => (Math.atan2((b[0] - a[0]) * KX, (b[1] - a[1]) * KY) * 180 / Math.PI + 360) % 360;
+function screenAngle() { return (screen.orientation && screen.orientation.angle) || window.orientation || 0; }
+function onOrientation(e) {
+  let h = null;
+  if (typeof e.webkitCompassHeading === 'number') h = e.webkitCompassHeading;   // iOS：已是順時針、以北為 0
+  else if (e.absolute && typeof e.alpha === 'number') h = 360 - e.alpha;       // Android：alpha 為逆時針
+  if (h === null) return;
+  H.compass = (h + screenAngle()) % 360;
+  setHeading();
+}
+// iOS 必須在使用者點擊時才能要求指南針權限，所以在「定位」「開始導航」「指北針」按鈕裡呼叫
+async function enableCompass() {
+  if (H.compassOn || typeof DeviceOrientationEvent === 'undefined') return;
+  try {
+    if (typeof DeviceOrientationEvent.requestPermission === 'function' && await DeviceOrientationEvent.requestPermission() !== 'granted') return;
+  } catch (e) { return; }
+  H.compassOn = true;
+  addEventListener('ondeviceorientationabsolute' in window ? 'deviceorientationabsolute' : 'deviceorientation', onOrientation);
+}
+function setCourse(deg) { H.course = deg; H.courseAt = Date.now(); setHeading(); }
+function setHeading() {
+  const moving = H.course !== null && Date.now() - H.courseAt < 5000;
+  const target = moving ? H.course : H.compass;
+  if (target === null) return;
+  // 平滑，避免指南針抖動
+  H.value = H.value === null ? target : (H.value + 0.3 * wrap180(target - H.value) + 360) % 360;
+  refreshHeading();
+  if (S.nav && S.follow === 'heading') rotateMapTo(-H.value);
+}
+function refreshHeading() {
+  const el = meMarker && meMarker.getElement() && meMarker.getElement().querySelector('.m-me');
+  if (!el) return;
+  el.classList.toggle('has-h', H.value !== null);
+  // 標記不會跟著地圖轉，所以螢幕上的角度 = 面向 + 地圖旋轉角
+  if (H.value !== null) el.querySelectorAll('.hd, i').forEach(x => { x.style.transform = `rotate(${H.value + map.getBearing()}deg)`; });
+}
+// 每個畫面最多轉一次地圖，用最新的目標角度（指南針事件一秒可達數十次）
+let bearingFrame = null, bearingTarget = 0, rotatingByCode = false;
+function rotateMapTo(deg) {
+  bearingTarget = deg;
+  if (bearingFrame) return;
+  bearingFrame = requestAnimationFrame(() => {
+    bearingFrame = null;
+    if (Math.abs(wrap180(map.getBearing() - bearingTarget)) < 1) return;
+    rotatingByCode = true; map.setBearing(bearingTarget); rotatingByCode = false;
+  });
+}
+function renderCompass() {
+  $('needle').style.transform = `rotate(${map.getBearing()}deg)`;
+  $('compassBtn').classList.toggle('follow', !!S.nav && S.follow === 'heading');
+  $('compassBtn').style.display = S.nav || Math.abs(wrap180(map.getBearing())) > 1 ? '' : 'none';
+  $('locBtn').classList.toggle('recenter', !!S.nav && S.follow === 'off');
+}
+map.on('rotate', () => {
+  refreshHeading(); renderCompass();
+  if (!rotatingByCode && S.nav && S.follow === 'heading') S.follow = 'north';  // 使用者自己轉地圖
+});
+map.on('dragstart', () => { if (S.nav && S.follow !== 'off') { S.follow = 'off'; renderCompass(); } });
+
+/* ---------- GPS 持續追蹤（定位點與導航共用） ---------- */
+let watchId = null, gpsError = null;
+function startWatch() {
+  if (watchId !== null || SIM || !navigator.geolocation) return;
+  watchId = navigator.geolocation.watchPosition(onFix, onGpsError, { enableHighAccuracy: true, maximumAge: 2000, timeout: 20000 });
 }
 
 function selectMode(m) { S.mode = m; S.spot = null; render(); drawMap(); }
@@ -381,21 +455,28 @@ function setNavRoute(route) {
 }
 function startNav(route, key, dest) {
   stopNav();
-  S.nav = { key, dest, caption: '', warn: false, gps: 'waiting', watch: null, timer: null };
+  S.nav = { key, dest, caption: '', warn: false, gps: gpsError || (S.gps ? 'ok' : 'waiting'), timer: null };
   setNavRoute(route);
-  S.view = 'nav'; S.panel = null; S.spot = null; S.arrived = false;
+  S.view = 'nav'; S.panel = null; S.spot = null; S.arrived = false; S.follow = 'heading';
   render(); drawMap(false);
-  map.setView([S.nav.pts[0][1], S.nav.pts[0][0]], 17);
+  map.setView([S.nav.me[1], S.nav.me[0]], 17);
+  enableCompass();
   if (SIM) startSim();
-  else if (navigator.geolocation) {
-    S.nav.watch = navigator.geolocation.watchPosition(onFix, onGpsError, { enableHighAccuracy: true, maximumAge: 2000, timeout: 20000 });
-  } else onGpsError({ code: 0 });
+  else if (navigator.geolocation) startWatch();
+  else onGpsError({ code: 0 });
   update();
 }
 function onFix(pos) {
-  const n = S.nav; if (!n || n.timer) return;
-  const p = [pos.coords.longitude, pos.coords.latitude];
-  S.gps = p; n.gps = 'ok'; n.me = p;
+  const p = [pos.coords.longitude, pos.coords.latitude], c = pos.coords;
+  gpsError = null;
+  // 行進方向：GPS 有給且在走動時用它；否則用前後兩次定位算
+  if (c.heading !== null && !Number.isNaN(c.heading) && c.speed > 0.7) setCourse(c.heading);
+  else if (H.last && dist(H.last, p) > 8) setCourse(bearingOf(H.last, p));
+  if (!H.last || dist(H.last, p) > 8) H.last = p;
+  S.gps = p;
+  const n = S.nav;
+  if (!n || n.timer) return drawMe();
+  n.gps = 'ok'; n.me = p;
   const q = project(n.pts, n.cum, p);
   if (q.d > OFF_ROUTE_M) {
     if (++n.off >= 3 && !n.rerouting) return reroute(p);
@@ -406,17 +487,19 @@ function onFix(pos) {
   update();
 }
 function onGpsError(e) {
-  if (!S.nav) return;
-  S.nav.gps = e.code === 1 ? 'denied' : 'unavailable';
+  gpsError = e.code === 1 ? 'denied' : 'unavailable';
+  if (e.code === 1 && watchId !== null) { navigator.geolocation.clearWatch(watchId); watchId = null; }
+  if (!S.nav || S.nav.timer) return;
+  S.nav.gps = gpsError;
   renderSheet();
 }
 function startSim() {
   const n = S.nav;
-  if (n.watch !== null) { navigator.geolocation.clearWatch(n.watch); n.watch = null; }
   n.gps = 'sim';
   n.timer = setInterval(() => {
     n.pos = Math.min(n.total, n.pos + SIM_M_PER_S / 10);
     n.me = pointAt(n.pts, n.cum, n.pos).p;
+    setCourse(bearingOf(n.me, pointAt(n.pts, n.cum, Math.min(n.total, n.pos + 8)).p));
     update();
   }, 100);
   renderSheet();
@@ -435,10 +518,7 @@ async function reroute(p) {
 }
 function stopNav() {
   const n = S.nav;
-  if (n) {
-    if (n.timer) clearInterval(n.timer);
-    if (n.watch !== null && navigator.geolocation) navigator.geolocation.clearWatch(n.watch);
-  }
+  if (n && n.timer) clearInterval(n.timer);
   try { speechSynthesis.cancel(); } catch (e) { /* 不支援語音 */ }
 }
 function update() {
@@ -450,7 +530,7 @@ function update() {
   const { i } = pointAt(n.pts, n.cum, n.pos);
   if (n.doneLine) n.doneLine.setLatLngs([...n.pts.slice(0, i), pointAt(n.pts, n.cum, n.pos).p].map(c => [c[1], c[0]]));
   drawMe();
-  if (!map.getBounds().pad(-0.25).contains([n.me[1], n.me[0]])) map.panTo([n.me[1], n.me[0]], { animate: true });
+  if (S.follow !== 'off') map.panTo([n.me[1], n.me[0]], { animate: true, duration: 0.3 });
   // 到校：進入校園圍籬 50 公尺內；非學校目的地則走到終點附近
   const near = n.dest.fence ? fenceDistance(n.me, n.dest.fence) <= FENCE_BUFFER_M : false;
   if (near || n.pos >= n.total - 15) return arrive(near);
@@ -471,7 +551,8 @@ function arrive(viaFence) {
 }
 function endNav() {
   stopNav();
-  S.nav = null; S.view = S.routes ? 'routes' : 'home'; S.arrived = false; S.panel = null;
+  S.nav = null; S.view = S.routes ? 'routes' : 'home'; S.arrived = false; S.panel = null; S.follow = 'off';
+  map.setBearing(0);
   render(); drawMap(true);
 }
 
@@ -552,6 +633,16 @@ const A = {
   nearOnly: () => { if (S.layerOn) { S.nearOnly = !S.nearOnly; renderOverlay(); drawMap(); } },
   closeSpot: () => { S.spot = null; renderOverlay(); },
   closePin: () => { clearPin(); renderOverlay(); },
+  // 指北針：導航中切換「朝前進方向／北方朝上」，平時轉回北方朝上
+  compass: () => {
+    enableCompass();
+    if (S.nav) {
+      S.follow = S.follow === 'heading' ? 'north' : 'heading';
+      if (S.follow === 'north') map.setBearing(0); else if (H.value !== null) rotateMapTo(-H.value);
+      map.panTo([S.nav.me[1], S.nav.me[0]]);
+    } else map.setBearing(0);
+    renderCompass();
+  },
   pinHome: () => {
     const p = S.pin;
     P.home = { name: '家', glyph: '家', addr: p.name === '地圖上選的位置' ? '自訂的家' : p.name, lon: p.lon, lat: p.lat, kind: 'home' };
@@ -580,6 +671,14 @@ const A = {
     } catch (e) { toast('無法規劃前往據點的路線：' + e.message); }
   },
   locate: async () => {
+    enableCompass();
+    if (S.nav) {
+      S.follow = 'heading'; renderCompass();
+      map.setView([S.nav.me[1], S.nav.me[0]], Math.max(map.getZoom(), 17));
+      if (H.value !== null) rotateMapTo(-H.value);
+      return;
+    }
+    startWatch();
     try {
       const p = await getPosition(); S.gps = p; drawMe();
       map.setView([p[1], p[0]], Math.max(map.getZoom(), 16));
@@ -645,7 +744,7 @@ function sheetHeight() { const sh = $('sheet'); return sh.childElementCount ? sh
 let toastT = null;
 function toast(text) { S.toast = text; clearTimeout(toastT); toastT = setTimeout(() => { S.toast = null; renderOverlay(); }, 3200); renderOverlay(); }
 
-function render() { renderTop(); renderSheet(); renderOverlay(); renderSos(); renderFabs(); }
+function render() { renderTop(); renderSheet(); renderOverlay(); renderSos(); renderFabs(); renderCompass(); }
 
 function renderTop() {
   const t = $('top');
@@ -903,7 +1002,7 @@ addEventListener('resize', () => { renderFabs(); renderSheet(); });
 (async function init() {
   if (P.home) S.from = P.home;
   render();
-  try { const me = await myLocationPlace(); S.from = me; map.setView([me.lat, me.lon], 16); }
+  try { const me = await myLocationPlace(); S.from = me; map.setView([me.lat, me.lon], 16); startWatch(); }
   catch (e) { if (S.from) drawMap(true); }
   render();
 })();

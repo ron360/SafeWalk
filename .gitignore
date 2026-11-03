@@ -10,3 +10,6 @@ data/cache/
 cache/
 docs/*.html
 data/manual/
+
+# 資料庫匯出檔
+*.dump

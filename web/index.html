@@ -19,6 +19,9 @@
       <svg class="icon" width="20" height="20" viewBox="0 0 24 24"><path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/></svg>
       <span>據點</span>
     </button>
+    <button id="compassBtn" class="fab" data-act="compass" title="指北／朝前進方向">
+      <svg id="needle" width="22" height="22" viewBox="0 0 24 24"><path d="M12 2 15.5 12h-7z" fill="#c0392b"/><path d="M12 22 8.5 12h7z" fill="#98989b"/></svg>
+    </button>
     <button id="locBtn" class="fab" data-act="locate" title="回到我的位置">
       <svg class="icon" width="20" height="20" viewBox="0 0 24 24"><polygon points="3 11 22 2 13 21 11 13 3 11"/></svg>
     </button>
@@ -31,6 +34,7 @@
   <div id="overlay"></div>
 </div>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/leaflet-rotate@0.2.8/dist/leaflet-rotate.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

@@ -1,0 +1,5 @@
+# 網域指向這台主機後，Caddy 會自動向 Let's Encrypt 申請並續期 HTTPS 憑證
+{$DOMAIN} {
+	encode gzip
+	reverse_proxy api:8000
+}
