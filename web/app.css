@@ -243,3 +243,10 @@ input { font: inherit; color: inherit; }
   .popup { left: 16px; right: auto; width: 400px; bottom: 16px; }
   .toast { left: 16px; right: auto; width: 400px; }
 }
+
+/* 已選位置的地址（行程編輯頁輸入框下方）與選取卡片 */
+.seladdr { font-size: 12px; color: var(--color-neutral-700); display: flex; align-items: center; gap: 4px; margin-top: 3px; min-height: 0; }
+.seladdr:empty { display: none; }
+.selcard { display: flex; gap: 10px; align-items: center; border: 1px solid var(--color-accent-500); background: var(--color-accent-100); padding: 10px 12px; }
+.layer-row .mark { width: 30px; display: flex; justify-content: center; flex: none; }
+.chip svg { color: var(--steel); }
