@@ -150,9 +150,15 @@ def address_results(conn, a):
 
 @app.get("/reverse")
 def reverse(lat: float, lon: float):
-    """地圖上點選的位置 → 學校（在校園圍籬內）或最近的門牌。"""
+    """地圖上點選的位置 → 學校（在校園圍籬內）或最近的門牌。
+    不在臺北市行政界線內時回傳 outside=true（路網與安全資料只有臺北市）。"""
     pt = {"lat": lat, "lon": lon}
     with connect() as conn:
+        inside = conn.execute("""
+            SELECT bool_or(ST_Contains(geom, ST_SetSRID(ST_MakePoint(%(lon)s, %(lat)s), 4326))) AS inside
+            FROM opendata.taipei_boundary""", pt).fetchone()["inside"]
+        if not inside:
+            return {"name": "臺北市以外", "kind": "point", "address": None, "lon": lon, "lat": lat, "geofence": None, "outside": True}
         school = conn.execute("""
             SELECT s.name, s.address, ST_X(s.geom) AS lon, ST_Y(s.geom) AS lat, ST_AsGeoJSON(f.geom, 6)::json AS geofence
             FROM opendata.school_geofences f JOIN opendata.schools s USING (name)

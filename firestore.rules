@@ -1,0 +1,23 @@
+rules_version = '2';
+
+// SafeWalk Firestore 存取規則
+// 套用方式：Firebase 主控台 → Firestore Database → 規則（Rules）分頁，整段貼上後按「發布」
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // users/{uid}：稱呼、常用地點、緊急聯絡人。只有登入的本人能讀寫自己的資料
+    match /users/{uid} {
+      allow read, delete: if request.auth != null && request.auth.uid == uid;
+      allow create, update: if request.auth != null && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['name', 'places', 'contacts', 'createdAt', 'updatedAt'])
+        && (!('name' in request.resource.data) || (request.resource.data.name is string && request.resource.data.name.size() <= 30))
+        && (!('places' in request.resource.data) || (request.resource.data.places is list && request.resource.data.places.size() <= 30))
+        && (!('contacts' in request.resource.data) || (request.resource.data.contacts is list && request.resource.data.contacts.size() <= 20));
+    }
+
+    // 其他路徑一律拒絕（家長綁定、行程分享等之後再加）
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

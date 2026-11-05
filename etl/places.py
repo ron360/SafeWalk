@@ -1,6 +1,7 @@
 """第六步：建立地點搜尋用的資料表，讓起訖點可以輸入臺北市任何地點、地址或路名。
 
 - opendata.addresses  門牌（約 25 萬筆）：精確查門牌號碼
+- opendata.taipei_boundary  臺北市行政界線，判斷地點是否在服務範圍內
 - opendata.places     可搜尋的地點：
     road     街路段、巷、弄（取最接近中心的門牌當代表點）
     school   學校（附校園圍籬，由 opendata.schools 提供）
@@ -19,7 +20,7 @@ import geopandas as gpd
 import pandas as pd
 from sqlalchemy import create_engine, text
 
-from common import CACHE, DATABASE_URL, TWD97, WGS84, overpass
+from common import CACHE, DATABASE_URL, TWD97, WGS84, osmnx_call, overpass
 from doorplate import DoorplateIndex
 
 OSM_CACHE = CACHE / "osm_places.json"
@@ -104,6 +105,17 @@ def from_db(engine):
     return pd.read_sql(q, engine)
 
 
+def taipei_boundary():
+    """臺北市行政界線（OSM），用來判斷地點是否在服務範圍內；快取於 data/cache/taipei_boundary.geojson。"""
+    path = CACHE / "taipei_boundary.geojson"
+    if path.exists():
+        return gpd.read_file(path)
+    import osmnx as ox
+    gdf = osmnx_call(ox.geocode_to_gdf, "臺北市, 臺灣")[["geometry"]]
+    gdf.to_file(path, driver="GeoJSON")
+    return gdf
+
+
 def main():
     engine = create_engine(DATABASE_URL)
     idx = DoorplateIndex()
@@ -125,6 +137,7 @@ def main():
     places["search"] = places["name"].map(normalize)
     places = gpd.GeoDataFrame(places, geometry=gpd.points_from_xy(places.lon, places.lat), crs=WGS84).drop(columns=["lon", "lat"])
     places.rename_geometry("geom").to_postgis("places", engine, schema="opendata", if_exists="replace", index=False)
+    taipei_boundary().rename_geometry("geom").to_postgis("taipei_boundary", engine, schema="opendata", if_exists="replace", index=False)
 
     with engine.begin() as conn:
         conn.execute(text("CREATE INDEX ON opendata.addresses (road, lane, alley, no)"))

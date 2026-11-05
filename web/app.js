@@ -43,7 +43,11 @@ function loadPrefs() {
   for (const x of p.places) x.addr = (x.addr || '').replace(/^地址 · /, '');  // 舊格式的地址前綴
   return p;
 }
-function savePrefs() { try { localStorage.setItem(PREF_KEY, JSON.stringify(P)); } catch (e) { /* 私密模式等情況無法儲存 */ } }
+// toCloud：登入時同步到帳號（account.js 設定 SafeWalk.onSave）
+function savePrefs(toCloud = true) {
+  try { localStorage.setItem(PREF_KEY, JSON.stringify(P)); } catch (e) { /* 私密模式等情況無法儲存 */ }
+  if (toCloud && window.SafeWalk && window.SafeWalk.onSave) window.SafeWalk.onSave();
+}
 
 const S = {
   from: null, to: null, routes: null, mode: 'friendly', night: false, depart: null,
@@ -171,13 +175,19 @@ function getPosition() {
       { enableHighAccuracy: true, timeout: 10000, maximumAge: 30000 });
   });
 }
+// 臺北市以外（目前位置、地圖點選、搜尋）一律顯示這句
+const OUTSIDE_MSG = 'SafeWalk 目前僅支援臺北市的路網與安全資料';
+// 是否在臺北市：後端用行政界線判斷；連不到後端時退回粗略的經緯度範圍
+async function placeAt(p) {
+  try { return await api('/reverse', { lat: p[1], lon: p[0] }); }
+  catch (e) { return { name: '地圖上選的位置', kind: 'point', lon: p[0], lat: p[1], outside: !inTaipei(p) }; }
+}
 async function myLocationPlace() {
   const p = await getPosition();
   S.gps = p; drawMe();
-  if (!inTaipei(p)) throw new Error('目前位置不在臺北市；路線資料目前只涵蓋臺北市');
-  let addr = '目前 GPS 定位';
-  try { const r = await api('/reverse', { lat: p[1], lon: p[0] }); addr = `目前位置 · ${r.name}${r.address ? '（' + r.address + '）' : ''}`; }
-  catch (e) { /* 查不到地址就只顯示目前定位 */ }
+  const r = await placeAt(p);
+  if (r.outside) throw Object.assign(new Error(OUTSIDE_MSG), { outside: true });
+  const addr = r.kind === 'point' ? '目前 GPS 定位' : `目前位置 · ${r.name}${r.address ? '（' + r.address + '）' : ''}`;
   return { name: '我的位置', addr, glyph: '定', kind: 'gps', lon: p[0], lat: p[1] };
 }
 
@@ -197,12 +207,14 @@ map.on('click', e => dropPin(e.latlng));
 async function dropPin(ll) {
   if (S.view === 'nav' || S.panel) return;  // 開著面板（含確認位置）時不放大頭針
   const p = { lon: ll.lng, lat: ll.lat };
-  if (!inTaipei([p.lon, p.lat])) { clearPin(); renderOverlay(); return toast('這裡不在臺北市。SafeWalk 目前只有臺北市的路網與安全資料'); }
+  if (!inTaipei([p.lon, p.lat])) { clearPin(); renderOverlay(); return toast(OUTSIDE_MSG); }
   S.spot = null;
   S.pin = { name: '查詢地點中…', addr: '', glyph: '點', kind: 'point', loading: true, ...p };
   drawPin(); renderOverlay();
-  try { const place = toPlace(await api('/reverse', { lat: p.lat, lon: p.lon })); if (S.pin && S.pin.lon === p.lon) S.pin = { ...place, ...p }; }
-  catch (err) { if (S.pin) S.pin = { ...S.pin, name: '地圖上選的位置', loading: false }; }
+  const r = await placeAt([p.lon, p.lat]);
+  if (!S.pin || S.pin.lon !== p.lon) return;  // 已經點了別處
+  if (r.outside) { clearPin(); renderOverlay(); return toast(OUTSIDE_MSG); }
+  S.pin = { ...toPlace(r), ...p };
   renderOverlay();
 }
 function drawPin() {
@@ -741,7 +753,7 @@ const A = {
     try {
       const p = await getPosition(); S.gps = p; drawMe();
       map.setView([p[1], p[0]], Math.max(map.getZoom(), 16));
-      if (!inTaipei(p)) toast('目前位置不在臺北市；路線資料目前只涵蓋臺北市');
+      if ((await placeAt(p)).outside) toast(OUTSIDE_MSG);
     } catch (e) { toast(e.message); }
   },
   openSettings: () => { S.panel = 'settings'; renderOverlay(); },
@@ -789,9 +801,17 @@ const A = {
   sosType: t => { S.sos.type = S.sos.type === t ? null : t; renderOverlay(); },
   sosShare: () => shareText(sosText()),
   sosClose: () => { S.panel = null; render(); },
+  logout: () => { if (window.SafeWalk.logout) window.SafeWalk.logout().then(() => renderOverlay()); },
   arrivedShare: () => shareText(`我已經平安抵達${S.nav.dest.name}了（${S.nav.arrivedAt}）。`),
 };
 window.A = A;
+// 給 account.js（帳號同步）使用的介面
+window.SafeWalk = {
+  prefs: P, account: null, onSave: null, logout: null,
+  save: toCloud => savePrefs(toCloud),
+  refresh: () => { renderTop(); if (S.panel === 'settings' || S.panel === 'edit') renderOverlay(); },
+  toast: text => toast(text),
+};
 document.addEventListener('click', e => {
   const el = e.target.closest('[data-act]');
   if (!el) return;
@@ -856,7 +876,7 @@ function renderTop() {
     t.innerHTML = `<div class="panel searchbar">
         <button style="display:flex;align-items:center;gap:10px;flex:1;min-width:0;height:100%" data-act="openEdit" data-arg="to">
           <span style="color:${STEEL}">${svg(ICON.search, 20)}</span><span class="ph">要去哪裡？學校、地址、地點</span></button>
-        <button class="avatar" data-act="openSettings" title="設定">安</button></div>`;
+        <button class="avatar" data-act="openSettings" title="設定">${esc(accountInitial())}</button></div>`;
   } else {
     t.innerHTML = `<div class="panel trip">
         <div class="side"><button class="ibtn" style="border:0" data-act="clearTrip" title="返回">${svg(ICON.back, 20)}</button></div>
@@ -1051,7 +1071,7 @@ function renderEditList() {
   let html = e.msg ? `<div class="note" style="margin-bottom:10px">${esc(e.msg)}</div>` : '';
   if (q && !e[e.field + 'Sel']) {
     const outside = outsideTaipei(q, e.results.length > 0);
-    if (outside) html += `<div class="err" style="margin-bottom:10px">「${esc(outside)}」不在臺北市。SafeWalk 目前只有臺北市的路網與安全資料，請輸入臺北市內的地點。</div>`;
+    if (outside) html += `<div class="err" style="margin-bottom:10px">${OUTSIDE_MSG}</div>`;
     html += e.results.length
       ? `<div class="listtitle">搜尋結果</div>` + e.results.map((p, i) => placeRow(p, i)).join('')
       : outside ? '' : `<div class="note" style="text-align:center;border-style:dashed">找不到「${esc(q)}」。可以試試地址（例如：松江路170巷）、學校、捷運站或地標名稱，或直接在地圖上點選。</div>`;
@@ -1065,10 +1085,31 @@ function renderEditList() {
 const placeRow = (p, i) => `<button class="place" data-act="pick" data-arg="${i}"><span class="g">${esc(p.glyph)}</span>
   <span style="flex:1;min-width:0;display:flex;flex-direction:column"><span class="nm">${esc(p.name)}</span><span class="ad ellip">${esc(p.addr)}</span></span></button>`;
 
+// 右上角頭像：登入後顯示稱呼的第一個字
+function accountInitial() {
+  const a = window.SafeWalk && window.SafeWalk.account;
+  return a && a.name ? a.name.slice(0, 1) : '安';
+}
+function accountHtml() {
+  const a = window.SafeWalk && window.SafeWalk.account;
+  if (!a) {
+    return `<div style="display:flex;flex-direction:column;gap:8px"><div class="section-k">帳號</div><div class="box">
+      <div class="opt"><span class="tx"><b>尚未登入</b><span>登入後，常用地點與緊急聯絡人會存在帳號裡，換手機也不會不見</span></span>
+        <a class="chip" href="auth.html" style="text-decoration:none;color:inherit">登入／註冊</a></div></div></div>`;
+  }
+  const status = a.syncing ? '同步中…' : a.error ? '同步失敗，資料暫存在這支手機' : '常用地點與聯絡人已同步到帳號';
+  return `<div style="display:flex;flex-direction:column;gap:8px"><div class="section-k">帳號</div><div class="box">
+    <div class="contact"><span class="ini">${esc(accountInitial())}</span>
+      <span style="flex:1;min-width:0;display:flex;flex-direction:column"><b class="ellip" style="font-size:15px">${esc(a.name || '（尚未設定稱呼）')}</b>
+        <span class="sub small ellip">${esc(a.label)}</span><span class="sub small">${status}</span></span>
+      <button class="chip" data-act="logout">登出</button></div></div></div>`;
+}
+
 function settingsHtml() {
   const row = (title, desc, key) => `<div class="opt"><span class="tx"><b>${title}</b><span>${desc}</span></span>${toggleHtml(P[key], 'pref', key)}</div>`;
   return `<div class="page" style="gap:20px">
     <div class="pagehead"><button class="ibtn" data-act="close">${svg(ICON.back, 20)}</button><div class="t2" style="font-size:24px">設定</div></div>
+    ${accountHtml()}
     <div style="display:flex;flex-direction:column;gap:8px"><div class="section-k">緊急聯絡人</div><div class="box">
       ${P.contacts.map(c => `<div class="contact"><span class="ini">${esc(c.name.slice(0, 1))}</span>
         <span style="flex:1;min-width:0;display:flex;flex-direction:column"><b class="ellip" style="font-size:15px">${esc(c.name)}</b><span class="sub small">${esc(c.phone)}</span></span>
@@ -1131,7 +1172,7 @@ function renderPlaceList() {
   const q = e.q.trim();
   if (q) {
     const outside = outsideTaipei(q, e.results.length > 0);
-    if (outside) html += `<div class="err">「${esc(outside)}」不在臺北市，請輸入臺北市內的地點。</div>`;
+    if (outside) html += `<div class="err">${OUTSIDE_MSG}</div>`;
     html += e.results.map((p, i) => `<button class="place" data-act="plPick" data-arg="${i}"><span class="g">${esc(p.glyph)}</span>
       <span style="flex:1;min-width:0;display:flex;flex-direction:column"><span class="nm">${esc(p.name)}</span><span class="ad ellip">${esc(p.addr)}</span></span></button>`).join('');
   }
@@ -1170,6 +1211,9 @@ addEventListener('resize', () => { renderFabs(); renderSheet(); });
   if (homePlace()) S.from = savedEndpoint(homePlace());
   render();
   try { const me = await myLocationPlace(); S.from = me; map.setView([me.lat, me.lon], 16); startWatch(); }
-  catch (e) { if (S.from) drawMap(true); }
+  catch (e) {
+    if (e.outside) toast(OUTSIDE_MSG);  // 地圖留在臺北市
+    else if (S.from) drawMap(true);
+  }
   render();
 })();
