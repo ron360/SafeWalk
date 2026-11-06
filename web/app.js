@@ -1235,7 +1235,6 @@ function renderOverlay() {
       <div class="box">${LAYERS.map(([k, mark, title, desc]) => `<div class="opt layer-row"><span class="mark">${mark}</span>
         <span class="tx"><b>${title}</b><span>${desc}</span></span>${toggleHtml(P.layers[k], 'layer', k)}</div>`).join('')}</div>
       <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="chip ${S.nearOnly ? 'on' : ''}" data-act="nearOnly">安心據點只顯示路線 100 公尺內</button></div>
-      <div class="sub small">目前顯示 ${visibleSpots().length} 個安心據點 · 資料：臺北市警察局、經濟部超商登記（門牌定位）、114 年交通事故</div>
     </div>`;
   }
 
@@ -1332,8 +1331,6 @@ function renderEditList() {
       : outside ? '' : `<div class="note" style="text-align:center;border-style:dashed">找不到「${esc(q)}」。可以試試地址（例如：松江路170巷）、學校、捷運站或地標名稱，或直接在地圖上點選。</div>`;
   } else if (P.recent.length) {
     html += `<div class="listtitle">最近去過</div>` + P.recent.map((p, i) => placeRow(p, 100 + i)).join('');
-  } else {
-    html += `<div class="hint">可以輸入臺北市的地址（寫到路、巷或門牌號碼都可以）、學校、捷運站、公園、商店等地點，也可以用目前位置、家，或直接在地圖上點選。</div>`;
   }
   el.innerHTML = html;
 }
@@ -1377,12 +1374,11 @@ function settingsHtml() {
           <span class="sub small">${esc([sp.name, sp.addr].filter(Boolean).join(' · '))}</span></span>
         <button data-act="placeEdit" data-arg="${sp.id}" class="ibtn" style="border:0" title="修改">${svg(ICON.edit)}</button></div>`).join('')}
       <button class="opt" data-act="placeEdit" data-arg="new" style="color:${STEEL};font-weight:700;font-size:14px"><span class="ini" style="background:none;border:1px dashed var(--color-accent-500);font-weight:400;font-size:18px">+</span>新增常用地點</button>
-    </div><div class="sub small">例如家、學校、補習班、外婆家。規劃路線時可以一鍵選用。</div></div>
+    </div></div>
     <div style="display:flex;flex-direction:column;gap:8px"><div class="section-k">導航</div><div class="box">
       ${row('語音提示', '轉彎方向、事故熱點與前方路況，不用一直看手機', 'voice')}
       ${row('安心據點提醒', '經過超商、派出所前主動提醒', 'remind')}
     </div></div>
-    <div class="sub small" style="line-height:1.6">聯絡人與常用地點只存在這支手機上，不會上傳。</div>
   </div>`;
 }
 const LAYERS = [
@@ -1399,14 +1395,14 @@ function placeHtml() {
       <div class="t2" style="font-size:24px">${e.isNew ? '新增常用地點' : `修改「${esc(e.label)}」`}</div></div>
     <div style="display:flex;flex-direction:column;gap:6px">
       <div class="section-k">名稱</div>
-      <input class="input" data-input="plLabel" value="${esc(e.label)}" placeholder="例如：家、學校、補習班" maxlength="10" ${e.id === 'home' ? 'readonly' : ''}>
+      <input class="input" data-input="plLabel" value="${esc(e.label)}" maxlength="10" ${e.id === 'home' ? 'readonly' : ''}>
       ${e.id === 'home' ? '' : `<div class="quick">${LABEL_SUGGEST.filter(x => x !== '家' || !homePlace()).map(x => `<button class="chip" data-act="plLabel" data-arg="${x}">${x}</button>`).join('')}</div>`}
     </div>
     <div style="display:flex;flex-direction:column;gap:6px">
       <div class="section-k">位置</div>
       ${e.sel ? `<div class="selcard"><span style="color:${STEEL};line-height:0">${svg(ICON.pin, 20)}</span>
         <div style="min-width:0"><div style="font-weight:700">${esc(e.sel.name)}</div><div class="sub small">${esc(e.sel.addr || '')}</div></div></div>` : ''}
-      <input class="input" data-input="plQ" value="${esc(e.q)}" placeholder="${e.sel ? '重新輸入地址或地點' : '輸入地址或地點，例如：松江路170巷2號'}" autocomplete="off">
+      <input class="input" data-input="plQ" value="${esc(e.q)}" placeholder="${e.sel ? '重新輸入地址或地點' : '輸入地址或地點'}" autocomplete="off">
       <div class="quick">
         <button class="chip" data-act="plMyLoc"><b>定</b>使用目前位置</button>
         <button class="chip" data-act="plMapPick">${svg(ICON.pin, 15)}在地圖上點選</button>
@@ -1448,13 +1444,12 @@ function placeConfirmHtml() {
 function contactsHtml() {
   const SW = window.SafeWalk, C = SW.contacts || { incoming: [], outgoing: [], accepted: [] };
   const head = '<div class="section-k">緊急聯絡人</div>';
-  const foot = '<div class="sub small">需要雙方都有 SafeWalk 帳號；對方確認後會互相加入。求救與分享行程時，會用簡訊傳給已確認、有手機號碼的聯絡人。</div>';
   if (!SW.account) {
     return `<div style="display:flex;flex-direction:column;gap:8px">${head}<div class="box">
       <div class="opt"><span class="tx"><b>登入後才能新增緊急聯絡人</b><span>用對方的手機號碼或 Email 送出邀請，對方確認後就會互相加入</span></span>
         <a class="chip" href="auth.html" style="text-decoration:none;color:inherit">登入</a></div>
       ${P.contacts.map(c => personRow(c, `<span class="sub small">${esc(c.phone || c.account || '')}</span>`, '')).join('')}
-    </div>${foot}</div>`;
+    </div></div>`;
   }
   const rm = (id, text) => `<button class="chip ${S.removing === id ? 'danger' : ''}" data-act="contactRemove" data-arg="${esc(id)}">${S.removing === id ? '確定？' : text}</button>`;
   const rows = [
@@ -1471,7 +1466,7 @@ function contactsHtml() {
   return `<div style="display:flex;flex-direction:column;gap:8px">${head}<div class="box">
     ${SW.contacts && !SW.contacts.ready ? '<div class="opt"><span class="tx"><span>讀取中…</span></span></div>' : rows.join('')}
     <button class="opt" data-act="invOpen" style="color:${STEEL};font-weight:700;font-size:14px"><span class="ini" style="background:none;border:1px dashed var(--color-accent-500);font-weight:400;font-size:18px">+</span>新增緊急聯絡人</button>
-  </div>${foot}</div>`;
+  </div></div>`;
 }
 const personRow = (c, detail, action) => `<div class="contact"><span class="ini">${esc((c.name || '?').slice(0, 1))}</span>
   <span style="flex:1;min-width:0;display:flex;flex-direction:column"><b class="ellip" style="font-size:15px">${esc(c.name || c.account)}</b>${detail}</span>${action}</div>`;
@@ -1494,7 +1489,7 @@ function inviteHtml() {
   return `<div class="scrim" style="z-index:860" data-act="invClose"></div><div class="bottom" style="z-index:870">
     <div class="t2">新增緊急聯絡人</div>
     <div class="sub">輸入對方註冊 SafeWalk 用的手機號碼或 Email。送出後對方會收到邀請，確認後你們就會互相成為緊急聯絡人。</div>
-    <input class="input" id="invQ" data-input="invQ" value="${esc(inv.q)}" placeholder="0912345678 或 name@example.com" autocomplete="off">
+    <input class="input" id="invQ" data-input="invQ" value="${esc(inv.q)}" autocomplete="off">
     ${inv.msg ? `<div class="${inv.ok ? 'note' : 'err'}">${esc(inv.msg)}</div>` : ''}
     ${inv.notFound ? `<button class="ghost full" data-act="invShare">${svg(ICON.share)}傳註冊連結給對方</button>` : ''}
     <button class="fill ${inv.busy ? 'dis' : ''}" data-act="invSend">${inv.busy ? '送出中…' : '送出邀請'}</button>
