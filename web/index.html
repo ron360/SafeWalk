@@ -9,6 +9,11 @@
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;700;900&display=swap">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
 <link rel="stylesheet" href="app.css">
+<script>
+  // 還不知道有沒有登入前先不顯示畫面，避免跳去登入頁前閃一下地圖（4 秒內沒結果就照常顯示）
+  try { if (localStorage.getItem('safewalk.guest') !== '1') document.documentElement.classList.add('auth-pending'); } catch (e) { /* 無法讀取就直接顯示 */ }
+  setTimeout(() => document.documentElement.classList.remove('auth-pending'), 4000);
+</script>
 </head>
 <body>
 <div id="app">

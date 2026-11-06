@@ -24,6 +24,11 @@ export const phoneLoginEmail = digits => `${digits}@phone.${firebaseConfig.authD
 // 0912345678 → +886912345678
 export const toE164 = digits => '+886' + digits.replace(/^0/, '');
 
+// 「先不登入，直接使用」：記在這支手機，之後打開 App 就不再先跳到登入畫面
+const GUEST_KEY = 'safewalk.guest';
+export const isGuest = () => { try { return localStorage.getItem(GUEST_KEY) === '1'; } catch (e) { return false; } };
+export const setGuest = on => { try { on ? localStorage.setItem(GUEST_KEY, '1') : localStorage.removeItem(GUEST_KEY); } catch (e) { /* 無法儲存時每次都會先看到登入畫面 */ } };
+
 // 使用者資料：users/{uid}，只有本人能讀寫
 export const userRef = uid => doc(db, 'users', uid);
 export async function loadUser(uid) {

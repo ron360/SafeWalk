@@ -5,17 +5,68 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // users/{uid}：稱呼、常用地點、緊急聯絡人。只有登入的本人能讀寫自己的資料
+    function signedIn() { return request.auth != null; }
+    function me() { return request.auth.uid; }
+
+    // users/{uid}：稱呼、常用地點。只有登入的本人能讀寫自己的資料
     match /users/{uid} {
-      allow read, delete: if request.auth != null && request.auth.uid == uid;
-      allow create, update: if request.auth != null && request.auth.uid == uid
+      allow read, delete: if signedIn() && me() == uid;
+      allow create, update: if signedIn() && me() == uid
         && request.resource.data.keys().hasOnly(['name', 'places', 'contacts', 'createdAt', 'updatedAt'])
         && (!('name' in request.resource.data) || (request.resource.data.name is string && request.resource.data.name.size() <= 30))
         && (!('places' in request.resource.data) || (request.resource.data.places is list && request.resource.data.places.size() <= 30))
         && (!('contacts' in request.resource.data) || (request.resource.data.contacts is list && request.resource.data.contacts.size() <= 20));
     }
 
-    // 其他路徑一律拒絕（家長綁定、行程分享等之後再加）
+    // accounts/{key}：用手機或 Email 找到帳號（新增緊急聯絡人用）
+    //   key = 'p_' + 手機（+886 格式）或 'e_' + 小寫 Email
+    //   只能登記自己驗證過的手機或 Email；登入者可以查單一帳號，不能列出全部
+    match /accounts/{key} {
+      allow get: if signedIn();
+      allow create, update: if signedIn()
+        && request.resource.data.keys().hasOnly(['uid', 'name'])
+        && request.resource.data.uid == me()
+        && request.resource.data.name is string && request.resource.data.name.size() <= 30
+        && (key == 'p_' + request.auth.token.get('phone_number', '-')
+            || key == 'e_' + request.auth.token.get('email', '-').lower());
+      allow delete: if signedIn() && resource.data.uid == me();
+    }
+
+    // contactRequests/{from}_{to}：緊急聯絡人邀請
+    //   邀請方建立（pending）→ 被邀請方確認（accepted）或拒絕（declined）
+    //   雙方都能讀、都能刪除（取消邀請或解除聯絡人）
+    match /contactRequests/{id} {
+      allow read: if signedIn() && (resource.data.from == me() || resource.data.to == me());
+      allow create: if signedIn()
+        && id == me() + '_' + request.resource.data.to
+        && request.resource.data.from == me()
+        && request.resource.data.to != me()
+        && request.resource.data.status == 'pending'
+        && request.resource.data.keys().hasOnly(['from', 'to', 'status', 'fromName', 'fromAccount', 'fromPhone', 'toName', 'toAccount', 'createdAt']);
+      allow update: if signedIn() && resource.data.to == me()
+        && resource.data.status == 'pending'
+        && request.resource.data.status in ['accepted', 'declined']
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'toName', 'toPhone', 'respondedAt']);
+      allow delete: if signedIn() && (resource.data.from == me() || resource.data.to == me());
+    }
+
+    // trips/{id}：行程即時分享。走路的人（owner）建立與更新；只有被分享的緊急聯絡人（viewers）能讀
+    match /trips/{id} {
+      allow read: if signedIn() && (resource.data.owner == me() || me() in resource.data.viewers);
+      allow create: if signedIn()
+        && request.resource.data.owner == me()
+        && request.resource.data.viewers is list && request.resource.data.viewers.size() <= 20
+        && request.resource.data.keys().hasOnly(['owner', 'ownerName', 'viewers', 'status', 'from', 'dest', 'mode',
+             'route', 'pos', 'remainMin', 'eta', 'startedAt', 'updatedAt', 'arrivedAt']);
+      allow update: if signedIn() && resource.data.owner == me()
+        && request.resource.data.owner == me()
+        && request.resource.data.viewers == resource.data.viewers
+        && request.resource.data.keys().hasOnly(['owner', 'ownerName', 'viewers', 'status', 'from', 'dest', 'mode',
+             'route', 'pos', 'remainMin', 'eta', 'startedAt', 'updatedAt', 'arrivedAt']);
+      allow delete: if signedIn() && resource.data.owner == me();
+    }
+
+    // 其他路徑一律拒絕
     match /{document=**} {
       allow read, write: if false;
     }

@@ -1,0 +1,17 @@
+# Render 一鍵部署設定（Blueprint）：Render → New → Blueprint → 選這個 GitHub 專案
+# 資料庫在 Supabase；DATABASE_URL 不放在這裡，部署時在 Render 的畫面上填入
+services:
+  - type: web
+    name: safewalk
+    runtime: docker
+    plan: free
+    region: singapore          # 離臺灣最近的 Render 機房
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /app/
+    autoDeploy: true           # push 到 main 就自動重新部署
+    branch: main
+    envVars:
+      - key: DATABASE_URL
+        sync: false            # 部署時手動填入 Supabase 的連線字串
+      - key: WEB_CONCURRENCY
+        value: "1"             # 免費方案記憶體 512 MB，用 1 個 worker

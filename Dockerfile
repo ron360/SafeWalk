@@ -15,5 +15,6 @@ RUN useradd --system --no-create-home safewalk
 USER safewalk
 WORKDIR /srv/backend
 EXPOSE 8000
-# 在 Caddy 後面：信任代理傳來的 X-Forwarded-* 標頭
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2", "--proxy-headers", "--forwarded-allow-ips", "*"]
+# 在 Caddy 或雲端平台的代理後面：信任代理傳來的 X-Forwarded-* 標頭
+# PORT、WEB_CONCURRENCY 由平台指定（Render 會給 PORT）；自己架設時預設 8000 埠、2 個 worker
+CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers ${WEB_CONCURRENCY:-2} --proxy-headers --forwarded-allow-ips '*'"]

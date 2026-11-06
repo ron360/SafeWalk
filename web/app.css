@@ -20,6 +20,7 @@ input { font: inherit; color: inherit; }
 .ellip { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 #app { position: fixed; inset: 0; overflow: hidden; }
+.auth-pending #app { visibility: hidden; }
 #map { position: absolute; inset: 0; z-index: 0; background: #eceef0; }
 .leaflet-container { font-family: var(--cjk); }
 .leaflet-tile-pane { filter: grayscale(.85) contrast(.95) brightness(1.02); }
@@ -250,3 +251,23 @@ input { font: inherit; color: inherit; }
 .selcard { display: flex; gap: 10px; align-items: center; border: 1px solid var(--color-accent-500); background: var(--color-accent-100); padding: 10px 12px; }
 .layer-row .mark { width: 30px; display: flex; justify-content: center; flex: none; }
 .chip svg { color: var(--steel); }
+
+/* 緊急聯絡人邀請 */
+.contact.invite-in { background: var(--color-accent-100); }
+.chip.danger { background: oklch(0.52 0.19 27); color: #fff; border-color: oklch(0.52 0.19 27); }
+.avatar { position: relative; }
+.avatar.has-dot::after { content: ""; position: absolute; top: -2px; right: -2px; width: 11px; height: 11px; border-radius: 50%; background: var(--red); border: 2px solid var(--color-bg); }
+
+/* 家人行程 */
+.famchip { display: flex; align-items: center; gap: 8px; padding: 6px 10px 6px 6px; background: var(--color-bg); box-shadow: var(--shadow-md);
+  border-left: 4px solid var(--steel); font-size: 13px; text-align: left; width: 100%; }
+.famchip .ini { width: 28px; height: 28px; font-size: 13px; }
+.famchip.arrived { border-left-color: #3c8d5a; }
+.famchip.ended { border-left-color: var(--color-neutral-400); opacity: .85; }
+.m-fam { width: 34px; height: 34px; border-radius: 50%; background: var(--steel); color: #fff; border: 3px solid #fff; box-shadow: var(--shadow-md);
+  display: flex; align-items: center; justify-content: center; font-weight: 900; font-size: 14px; transform: translate(-50%, -50%); }
+.gpsstate i.live { animation: pulse-dot 1.4s ease-in-out infinite; }
+@keyframes pulse-dot { 50% { opacity: .3 } }
+.checkbox { width: 22px; height: 22px; border: 1.5px solid var(--color-neutral-500); flex: none; display: flex; align-items: center; justify-content: center; }
+.checkbox.on { background: var(--steel); border-color: var(--steel); }
+.checkbox.on::after { content: ""; width: 10px; height: 5px; border-left: 2px solid #fff; border-bottom: 2px solid #fff; transform: rotate(-45deg) translate(1px, -1px); }

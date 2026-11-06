@@ -7,7 +7,7 @@ import {
   linkWithCredential, onAuthStateChanged, sendEmailVerification, sendPasswordResetEmail, signInWithEmailAndPassword,
   signInWithPhoneNumber, signInWithPopup, signOut, updatePassword, updateProfile,
 } from 'https://www.gstatic.com/firebasejs/11.0.2/firebase-auth.js';
-import { accountLabel, auth, loadUser, phoneLoginEmail, saveUser, toE164 } from './firebase.js';
+import { accountLabel, auth, loadUser, phoneLoginEmail, saveUser, setGuest, toE164 } from './firebase.js';
 
 const V = {
   view: 'login',          // login | register | smsReg | forgot | sms | code | newpw | done | account
@@ -298,7 +298,7 @@ const ACT = {
     finish('登入成功', `已使用 Google 帳號登入。${WELCOME}`);
   }),
   logout: () => run(async () => { await signOut(auth); V.view = 'login'; }),
-  guest: () => { location.href = './'; },
+  guest: () => { setGuest(true); location.href = './'; },
   noop: () => {},
 };
 

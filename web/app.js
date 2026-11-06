@@ -56,7 +56,13 @@ const S = {
   edit: { field: 'to', from: '', to: '', fromSel: null, toSel: null, results: [], msg: '' },
   nearOnly: false,
   placeEdit: null,  // 常用地點編輯中的資料
-  nav: null, arrived: false, toast: null, contactEdit: null,
+  nav: null, arrived: false, toast: null,
+  invite: null,     // 新增緊急聯絡人：{ q, msg, ok, notFound, busy }
+  sharePick: null,  // 開始導航前選擇分享對象：{ route, key, dest, sel: Set(uid) }
+  share: null,      // 導航中的行程分享：{ names }
+  family: null,     // 正在看的家人行程 id
+  prevView: null,
+  removing: null,   // 要解除的聯絡人或邀請 id（按兩次才刪除）
   sos: { hold: 0, type: null, police: null, pos: null },
   gps: null,  // 最近一次定位 [lon, lat]
   pin: null,  // 在地圖上點選的地點（設為家／前往）
@@ -241,7 +247,28 @@ function fitPadding() {
     : { paddingTopLeft: [30, $('top').offsetHeight + 40], paddingBottomRight: [80, sheetHeight() + 30] };
 }
 
+let famMarker = null;
+function drawFamily(fit) {
+  for (const k of ['fence', 'routes', 'hot', 'spots', 'labels', 'ends']) layers[k].clearLayers();
+  famMarker = null;
+  const t = currentFamilyTrip(); if (!t) return;
+  const ll = t.route.map(p => [p[1], p[0]]);
+  if (ll.length) {
+    L.polyline(ll, { color: '#fff', weight: 12, interactive: false }).addTo(layers.routes);
+    L.polyline(ll, { color: STYLE.friendly.stroke, weight: 7, interactive: false }).addTo(layers.routes);
+  }
+  if (t.dest) L.marker([t.dest.lat, t.dest.lon], { icon: icon(`<div class="m-school"><div>終</div><i></i><span>${esc(t.dest.name)}</span></div>`), interactive: false }).addTo(layers.ends);
+  if (t.pos) {
+    famMarker = L.marker([t.pos.lat, t.pos.lon], { icon: icon(`<div class="m-fam">${esc((t.ownerName || '?').slice(0, 1))}</div>`), zIndexOffset: 1200, interactive: false }).addTo(layers.ends);
+  }
+  if (fit) {
+    const pts = [...ll, ...(t.pos ? [[t.pos.lat, t.pos.lon]] : [])];
+    if (pts.length) map.fitBounds(L.latLngBounds(pts), { ...fitPadding(), maxZoom: 17 });
+  }
+}
+
 function drawMap(fit) {
+  if (S.view === 'family') return drawFamily(fit);
   for (const k of ['fence', 'routes', 'hot', 'spots', 'labels', 'ends']) layers[k].clearLayers();
   if (S.to) {
     if (S.to.fence && P.layers.fence) L.geoJSON(S.to.fence, { style: { color: '#94bce3', weight: 1, dashArray: '3 3', fillColor: '#e0e6ee', fillOpacity: .7 }, interactive: false }).addTo(layers.fence);
@@ -519,10 +546,14 @@ function setNavRoute(route) {
   const n = S.nav, pts = lineOf(route), cum = cumulative(pts);
   Object.assign(n, { route, pts, cum, total: cum[cum.length - 1], pos: 0, me: pts[0], prompts: buildPrompts(route, n.dest), fired: 0, off: 0 });
 }
-function startNav(route, key, dest) {
+// viewers：這次要分享的緊急聯絡人 uid；沒給且已在分享中（例如改去安心據點）就沿用並更新目的地
+function startNav(route, key, dest, viewers) {
   stopNav();
   S.nav = { key, dest, caption: '', warn: false, gps: gpsError || (S.gps ? 'ok' : 'waiting'), timer: null };
   setNavRoute(route);
+  if (S.gps) S.nav.me = S.gps;
+  keepAwake(true);
+  shareStart(viewers);
   S.view = 'nav'; S.panel = null; S.spot = null; S.arrived = false; S.follow = 'heading';
   render(); drawMap(false);
   map.setView([S.nav.me[1], S.nav.me[0]], 17);
@@ -577,7 +608,7 @@ async function reroute(p) {
   try {
     const res = await api('/routes', { from_lat: p[1], from_lon: p[0], to_lat: n.dest.lat, to_lon: n.dest.lon, night: S.night });
     const r = res.routes.find(x => x.mode === n.key) || res.routes.find(x => x.mode === 'friendly');
-    if (S.nav === n) { setNavRoute(r); drawMap(false); }
+    if (S.nav === n) { setNavRoute(r); drawMap(false); if (S.share) window.SafeWalk.updateTrip({ route: n.pts }); }
   } catch (e) { n.caption = '重新規劃失敗：' + e.message; }
   n.rerouting = false;
   update();
@@ -585,7 +616,57 @@ async function reroute(p) {
 function stopNav() {
   const n = S.nav;
   if (n && n.timer) clearInterval(n.timer);
+  keepAwake(false);
   try { speechSynthesis.cancel(); } catch (e) { /* 不支援語音 */ }
+}
+
+/* ---------- 導航中保持螢幕開啟（網頁在螢幕關閉後拿不到 GPS） ---------- */
+let wakeLock = null;
+async function keepAwake(on) {
+  try {
+    if (on && !wakeLock && navigator.wakeLock) {
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', () => { wakeLock = null; });
+    } else if (!on && wakeLock) { await wakeLock.release(); wakeLock = null; }
+  } catch (e) { /* 不支援或被拒絕：導航照常 */ }
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && S.nav && !S.arrived) keepAwake(true); });
+
+/* ---------- 行程即時分享（account.js 寫入 Firestore） ---------- */
+let shareLast = { at: 0, p: null };
+function tripInfo() {
+  const n = S.nav;
+  return {
+    from: S.from ? S.from.name : '目前位置', dest: { name: n.dest.name, lat: n.dest.lat, lon: n.dest.lon },
+    mode: STYLE[n.key] ? n.route.label : '前往安心據點', route: n.pts,
+    pos: { lat: n.me[1], lon: n.me[0], at: Date.now() }, remainMin: remainMin(), eta: eta(remainMin()),
+  };
+}
+function shareStart(viewers) {
+  const SW = window.SafeWalk;
+  if (!SW || !SW.startTrip) return;
+  if (!viewers && S.share) { SW.updateTrip({ dest: tripInfo().dest, route: S.nav.pts, mode: tripInfo().mode }); return; }
+  S.share = null;
+  if (!viewers || !viewers.length) return;
+  const names = SW.contacts.accepted.filter(c => viewers.includes(c.uid)).map(c => c.name);
+  SW.startTrip(tripInfo(), viewers).then(id => {
+    if (!id || !S.nav) return;
+    S.share = { names }; shareLast = { at: Date.now(), p: S.nav.me };
+    renderSheet();
+  });
+}
+// 每 10 秒或移動 30 公尺更新一次位置
+function shareTick() {
+  if (!S.share || !S.nav) return;
+  const now = Date.now(), p = S.nav.me;
+  if (now - shareLast.at < 10000 && shareLast.p && dist(shareLast.p, p) < 30) return;
+  shareLast = { at: now, p };
+  window.SafeWalk.updateTrip({ pos: { lat: p[1], lon: p[0], at: now }, remainMin: remainMin(), eta: eta(remainMin()) });
+}
+function shareStatus(status, extra = {}) {
+  if (!S.share) return;
+  const p = S.nav ? S.nav.me : null;
+  window.SafeWalk.updateTrip({ status, ...(p ? { pos: { lat: p[1], lon: p[0], at: Date.now() } } : {}), ...extra });
 }
 function update() {
   const n = S.nav; if (!n) return;
@@ -596,6 +677,7 @@ function update() {
   const { i } = pointAt(n.pts, n.cum, n.pos);
   if (n.doneLine) n.doneLine.setLatLngs([...n.pts.slice(0, i), pointAt(n.pts, n.cum, n.pos).p].map(c => [c[1], c[0]]));
   drawMe();
+  shareTick();
   if (S.follow !== 'off') map.panTo([n.me[1], n.me[0]], { animate: true, duration: 0.3 });
   // 到校：進入校園圍籬 50 公尺內；非學校目的地則走到終點附近
   const near = n.dest.fence ? fenceDistance(n.me, n.dest.fence) <= FENCE_BUFFER_M : false;
@@ -612,11 +694,14 @@ function arrive(viaFence) {
   const n = S.nav;
   stopNav(); n.timer = null;
   S.arrived = true; n.viaFence = viaFence; n.arrivedAt = hhmm(new Date());
-  speak('已抵達' + n.dest.name);
+  n.sharedWith = S.share ? S.share.names : null;
+  shareStatus('arrived', { remainMin: 0 }); S.share = null;
+  speak('已抵達' + n.dest.name + (n.sharedWith ? '，已通知家人' : ''));
   render();
 }
 function endNav() {
   stopNav();
+  shareStatus('ended'); S.share = null;
   S.nav = null; S.view = S.routes ? 'routes' : 'home'; S.arrived = false; S.panel = null; S.follow = 'off';
   map.setBearing(0);
   render(); drawMap(true);
@@ -624,15 +709,16 @@ function endNav() {
 
 /* ---------- 分享（手機內建分享或簡訊，不經過伺服器） ---------- */
 const mapLink = p => `https://maps.google.com/?q=${p[1].toFixed(6)},${p[0].toFixed(6)}`;
-const phones = () => P.contacts.map(c => c.phone.replace(/\D/g, ''));
+const smsContacts = () => P.contacts.filter(c => c.phone);
+const phones = () => smsContacts().map(c => c.phone.replace(/\D/g, ''));
 const smsHref = body => `sms:${phones().join(',')}?&body=${encodeURIComponent(body)}`;
 async function shareText(text) {
   if (navigator.share) {
     try { await navigator.share({ text }); return; } catch (e) { if (e.name === 'AbortError') return; }
   }
-  if (P.contacts.length) { location.href = smsHref(text); return; }
+  if (smsContacts().length) { location.href = smsHref(text); return; }
   try { await navigator.clipboard.writeText(text); toast('已複製，可以貼到 LINE 傳給家人'); }
-  catch (e) { toast('請先在設定新增家人的電話'); }
+  catch (e) { toast('請先在設定新增緊急聯絡人'); }
 }
 function tripText() {
   const r = currentRoute(), p = mePos() || [S.from.lon, S.from.lat];
@@ -696,13 +782,30 @@ const A = {
   toggleSheet: () => { S.sheetMin = !S.sheetMin; renderSheet(); },
   departNow: () => { S.depart = null; loadRoutes(); },
   departAt: () => { const d = new Date(Date.now() + 15 * 60000); S.depart = hhmm(d); loadRoutes(); },
-  start: () => { if (S.routes) startNav(S.routes[S.mode], S.mode, S.to); },
+  start: () => {
+    if (!S.routes) return;
+    const SW = window.SafeWalk, list = SW && SW.account && SW.contacts ? SW.contacts.accepted : [];
+    if (!list.length) return startNav(S.routes[S.mode], S.mode, S.to);
+    S.sharePick = { route: S.routes[S.mode], key: S.mode, dest: S.to, sel: new Set(list.map(c => c.uid)) };
+    renderOverlay();
+  },
+  shareToggle: uid => { const sel = S.sharePick.sel; if (sel.has(uid)) sel.delete(uid); else sel.add(uid); renderOverlay(); },
+  shareGo: () => { const sp = S.sharePick; S.sharePick = null; startNav(sp.route, sp.key, sp.dest, [...sp.sel]); },
+  shareSkip: () => { const sp = S.sharePick; S.sharePick = null; startNav(sp.route, sp.key, sp.dest, []); },
+  shareCancel: () => { S.sharePick = null; renderOverlay(); },
+  // 家人行程
+  openFamily: id => {
+    if (S.view === 'nav') return;
+    S.prevView = S.view === 'family' ? S.prevView : S.view; S.family = id; S.view = 'family'; S.panel = null; clearPin();
+    render(); drawMap(true);
+  },
+  closeFamily: () => { S.family = null; S.view = S.prevView || 'home'; map.setBearing(0); render(); drawMap(true); },
   shareTrip: () => shareText(tripText()),
   simulate: () => { if (S.nav) startSim(); },
   endNav, finish: endNav,
   toggleVoice: () => { if (P.voice) try { speechSynthesis.cancel(); } catch (e) { /* noop */ } P.voice = !P.voice; savePrefs(); renderSheet(); },
   openLayers: () => { S.panel = 'layers'; S.spot = null; renderOverlay(); },
-  close: () => { S.panel = null; S.spot = null; S.contactEdit = null; render(); },
+  close: () => { S.panel = null; S.spot = null; S.invite = null; S.removing = null; render(); },
   layer: k => { P.layers[k] = !P.layers[k]; savePrefs(); renderOverlay(); drawMap(); renderFabs(); },
   nearOnly: () => { S.nearOnly = !S.nearOnly; renderOverlay(); drawMap(); },
   closeSpot: () => { S.spot = null; renderOverlay(); },
@@ -786,18 +889,25 @@ const A = {
     P.places = P.places.filter(x => x.id !== e.id); savePrefs(); toast(`已刪除「${e.label}」`);
     leavePlaceEdit(null);
   },
-  editContact: id => { const c = P.contacts.find(x => x.id === id); S.contactEdit = c ? { ...c, err: '', del: false } : { id: null, name: '', phone: '', err: '', del: false }; renderOverlay(); },
-  saveContact: () => {
-    const e = S.contactEdit, name = e.name.trim(), digits = e.phone.replace(/\D/g, '');
-    if (!name) { e.err = '請輸入稱呼'; return renderOverlay(); }
-    if (!/^09\d{8}$/.test(digits)) { e.err = '請輸入 10 碼手機號碼，例如 0912-345-678'; return renderOverlay(); }
-    const phone = digits.replace(/^(\d{4})(\d{3})(\d{3})$/, '$1-$2-$3');
-    if (e.id) Object.assign(P.contacts.find(x => x.id === e.id), { name, phone });
-    else P.contacts.push({ id: 'c' + Date.now(), name, phone });
-    savePrefs(); S.contactEdit = null; renderOverlay();
+  // 緊急聯絡人：送出邀請 → 對方確認後雙方互相加入（account.js 處理雲端）
+  invOpen: () => { S.invite = { q: '', msg: '', ok: false, notFound: false, busy: false }; renderOverlay(); const el = $('invQ'); if (el) el.focus(); },
+  invClose: () => { S.invite = null; renderOverlay(); },
+  invSend: async () => {
+    const inv = S.invite;
+    if (inv.busy) return;
+    inv.busy = true; inv.msg = ''; renderOverlay();
+    const r = await window.SafeWalk.sendInvite(inv.q);
+    Object.assign(inv, { busy: false, msg: r.msg, ok: r.ok, notFound: !!r.notFound });
+    if (r.ok) { S.invite = null; toast(r.msg); }
+    renderOverlay();
   },
-  delContact: () => { const e = S.contactEdit; if (!e.del) { e.del = true; return renderOverlay(); } P.contacts = P.contacts.filter(x => x.id !== e.id); savePrefs(); S.contactEdit = null; renderOverlay(); },
-  closeContact: () => { S.contactEdit = null; renderOverlay(); },
+  invShare: () => shareText(`我想把你加為 SafeWalk 的緊急聯絡人，請先註冊帳號：${location.origin}${location.pathname.replace(/[^/]*$/, '')}auth.html`),
+  inviteAccept: id => window.SafeWalk.respondInvite(id, true),
+  inviteDecline: id => window.SafeWalk.respondInvite(id, false),
+  contactRemove: id => {
+    if (S.removing !== id) { S.removing = id; return renderOverlay(); }
+    S.removing = null; window.SafeWalk.removeContact(id);
+  },
   sosType: t => { S.sos.type = S.sos.type === t ? null : t; renderOverlay(); },
   sosShare: () => shareText(sosText()),
   sosClose: () => { S.panel = null; render(); },
@@ -809,8 +919,17 @@ window.A = A;
 window.SafeWalk = {
   prefs: P, account: null, onSave: null, logout: null,
   save: toCloud => savePrefs(toCloud),
-  refresh: () => { renderTop(); if (S.panel === 'settings' || S.panel === 'edit') renderOverlay(); },
+  refresh: () => { if (S.view !== 'nav') renderTop(); if (S.panel === 'settings' || S.panel === 'edit') renderOverlay(); },
   toast: text => toast(text),
+  trips: [], onTrips: null,
+};
+window.SafeWalk.onTrips = () => {
+  if (S.view === 'family') {
+    const t = currentFamilyTrip();
+    if (t && t.pos && famMarker) famMarker.setLatLng([t.pos.lat, t.pos.lon]);
+    else drawFamily(false);
+    renderSheet(); renderTop();
+  } else if (!S.nav && !S.picking) renderTop();
 };
 document.addEventListener('click', e => {
   const el = e.target.closest('[data-act]');
@@ -822,14 +941,13 @@ document.addEventListener('input', e => {
   const k = e.target.dataset.input;
   if (!k) return;
   if (k === 'from' || k === 'to') { S.edit[k] = e.target.value; S.edit[k + 'Sel'] = null; S.edit.field = k; searchPlaces(); renderEditFocus(); }
-  if (k === 'cName') S.contactEdit.name = e.target.value;
   if (k === 'plLabel') {
     S.placeEdit.label = e.target.value;
     const next = document.querySelector('[data-act="plNext"]');
     if (next) next.classList.toggle('dis', !(S.placeEdit.label.trim() && S.placeEdit.sel));
   }
   if (k === 'plQ') { S.placeEdit.q = e.target.value; searchPlaceEdit(); }
-  if (k === 'cPhone') S.contactEdit.phone = e.target.value;
+  if (k === 'invQ') { S.invite.q = e.target.value; }
   if (k === 'departTime' && e.target.value) { S.depart = e.target.value; loadRoutes(); }
 });
 document.addEventListener('focusin', e => { const k = e.target.dataset.input; if (k === 'from' || k === 'to') A.focus(k); });
@@ -859,8 +977,30 @@ function toast(text) { S.toast = text; clearTimeout(toastT); toastT = setTimeout
 
 function render() { renderTop(); renderSheet(); renderOverlay(); renderSos(); renderFabs(); renderCompass(); }
 
+const ago = ms => { const m = Math.round((Date.now() - ms) / 60000); return m < 1 ? '剛剛' : m < 60 ? `${m} 分鐘前` : `${Math.round(m / 60)} 小時前`; };
+function tripLine(t) {
+  const dest = t.dest ? t.dest.name : '目的地';
+  if (t.status === 'arrived') return `已平安抵達${dest}`;
+  if (t.status === 'ended') return `已結束前往${dest}的行程`;
+  return `正在前往${dest} · 剩約 ${t.remainMin} 分鐘`;
+}
+// 首頁上方：最近 30 分鐘內有動態的家人行程
+function familyChips() {
+  const trips = ((window.SafeWalk && window.SafeWalk.trips) || [])
+    .filter(t => t.status === 'active' || Date.now() - t.updatedMs < 30 * 60000);
+  return trips.map(t => `<button class="famchip ${t.status}" data-act="openFamily" data-arg="${esc(t.id)}">
+    <span class="ini">${esc((t.ownerName || '?').slice(0, 1))}</span><span class="ellip"><b>${esc(t.ownerName || '家人')}</b> ${esc(tripLine(t))}</span></button>`).join('');
+}
+
 function renderTop() {
   const t = $('top');
+  if (S.view === 'family') {
+    const trip = currentFamilyTrip();
+    t.innerHTML = `<div class="panel trip" style="align-items:center">
+        <div class="side"><button class="ibtn" style="border:0" data-act="closeFamily" title="返回">${svg(ICON.back, 20)}</button></div>
+        <div class="rows"><b style="font-size:16px">家人行程</b><span class="sub small">${esc(trip ? trip.ownerName || '家人' : '')}</span></div></div>`;
+    return renderFabs();
+  }
   if (S.picking) {
     const what = S.picking === 'place' ? `「${esc(S.placeEdit.label || '常用地點')}」的位置` : S.picking === 'from' ? '起點' : '終點';
     t.innerHTML = `<div class="notice"><span>在地圖上點選${what}，確認地址後按「確定」</span><button data-act="cancelPick">取消</button></div>`;
@@ -876,7 +1016,8 @@ function renderTop() {
     t.innerHTML = `<div class="panel searchbar">
         <button style="display:flex;align-items:center;gap:10px;flex:1;min-width:0;height:100%" data-act="openEdit" data-arg="to">
           <span style="color:${STEEL}">${svg(ICON.search, 20)}</span><span class="ph">要去哪裡？學校、地址、地點</span></button>
-        <button class="avatar" data-act="openSettings" title="設定">${esc(accountInitial())}</button></div>`;
+        <button class="avatar ${window.SafeWalk && window.SafeWalk.contacts && window.SafeWalk.contacts.incoming.length ? 'has-dot' : ''}" data-act="openSettings" title="設定">${esc(accountInitial())}</button></div>
+      ${familyChips()}`;
   } else {
     t.innerHTML = `<div class="panel trip">
         <div class="side"><button class="ibtn" style="border:0" data-act="clearTrip" title="返回">${svg(ICON.back, 20)}</button></div>
@@ -895,9 +1036,27 @@ function renderFabs() {
   $('fabs').style.top = wide() ? '16px' : ($('top').offsetTop + $('top').offsetHeight + 10) + 'px';
 }
 
+function currentFamilyTrip() { return ((window.SafeWalk && window.SafeWalk.trips) || []).find(t => t.id === S.family); }
+function familySheet() {
+  const t = currentFamilyTrip();
+  if (!t) return `<div class="loading">這個行程已結束分享</div><button class="ghost full" data-act="closeFamily">返回</button>`;
+  const c = (window.SafeWalk.contacts.accepted || []).find(x => x.uid === t.owner);
+  const tel = c && c.phone ? c.phone.replace(/\D/g, '') : '';
+  const color = t.status === 'arrived' ? STEEL : 'inherit';
+  return `<div class="grab"></div>
+    <div class="row"><div style="min-width:0">
+      <div class="big" style="font-size:24px;color:${color}">${esc(tripLine(t))}</div>
+      <div class="sub">${esc(t.from || '')} → ${esc(t.dest ? t.dest.name : '')} · ${esc(t.mode || '')}${t.status === 'active' ? ` · 預計 ${esc(t.eta || '')} 抵達` : ''}</div></div></div>
+    <div class="gpsstate"><i class="${t.status === 'active' ? 'on live' : ''}"></i>位置更新於 ${ago(t.pos ? t.pos.at : t.updatedMs)}
+      ${t.status === 'active' && Date.now() - (t.pos ? t.pos.at : t.updatedMs) > 3 * 60000 ? '（可能是手機螢幕關閉或訊號不好）' : ''}</div>
+    <div class="btns">${tel ? `<a class="primary" style="text-decoration:none" href="tel:${tel}">${svg(ICON.phone)}打給${esc(t.ownerName || '對方')}</a>` : ''}
+      ${t.pos ? `<a class="ghost" style="flex:1;text-decoration:none;color:inherit" href="${mapLink([t.pos.lon, t.pos.lat])}" target="_blank" rel="noopener">${svg(ICON.nav)}Google 地圖</a>` : ''}</div>`;
+}
+
 function renderSheet() {
   const sh = $('sheet');
   if (S.picking || S.panel === 'placeConfirm') { sh.innerHTML = ''; }
+  else if (S.view === 'family') { sh.innerHTML = familySheet(); }
   else if (S.view === 'nav' && S.nav) {
     const n = S.nav, label = STYLE[n.key] ? n.route.label + '路線' : '前往安心據點';
     const gps = { ok: ['on', '依 GPS 即時導航'], sim: ['on', '模擬步行中（測試用）'], waiting: ['', '正在取得 GPS 定位…'],
@@ -909,7 +1068,8 @@ function renderSheet() {
         <button class="iconbtn ${P.voice ? 'on' : ''}" data-act="toggleVoice" title="語音">${svg(ICON.speaker + (P.voice ? '<path d="M16 9a5 5 0 0 1 0 6"/><path d="M19.4 18.4a9 9 0 0 0 0-12.8"/>' : '<path d="m22 9-6 6"/><path d="m16 9 6 6"/>'), 22)}</button>
       </div>
       <div class="gpsstate"><i class="${gps[0]}"></i>${gps[1]}${n.gps !== 'ok' && n.gps !== 'sim' ? '<button data-act="simulate">模擬步行</button>' : ''}</div>
-      <div class="btns"><button class="ghost" style="flex:1" data-act="shareTrip">${svg(ICON.share)}傳給家人</button><button class="ghost" style="flex:1" data-act="endNav">結束導航</button></div>`;
+      ${S.share ? `<div class="gpsstate"><i class="on live"></i>即時分享給 ${esc(S.share.names.join('、'))}</div>` : ''}
+      <div class="btns"><button class="ghost" style="flex:1" data-act="shareTrip">${svg(ICON.msg)}傳簡訊給家人</button><button class="ghost" style="flex:1" data-act="endNav">結束導航</button></div>`;
   } else if (S.view === 'routes') {
     sh.innerHTML = `<button class="grab" data-act="toggleSheet" title="展開／收合"></button>` + routesSheet();
   } else sh.innerHTML = '';
@@ -1004,8 +1164,8 @@ function renderOverlay() {
         <div style="font-size:13px;font-weight:700">發生什麼事？<span style="font-weight:400;color:var(--color-neutral-600)">（可略過）</span></div>
         <div class="sostypes">${['被跟蹤', '受傷', '迷路'].map(t => `<button class="${S.sos.type === t ? 'on' : ''}" data-act="sosType" data-arg="${t}">${t}</button>`).join('')}</div>
       </div>
-      <button class="fill red" data-act="sosShare">${svg(ICON.msg, 20)}把我的位置傳給${P.contacts.length ? esc(P.contacts.map(c => c.name).join('、')) : '家人'}</button>
-      ${P.contacts.length ? '' : '<div class="note">還沒有設定緊急聯絡人，會改用手機的分享功能。可以到設定新增家人電話。</div>'}
+      <button class="fill red" data-act="sosShare">${svg(ICON.msg, 20)}把我的位置傳給${smsContacts().length ? esc(smsContacts().map(c => c.name).join('、')) : '家人'}</button>
+      ${smsContacts().length ? '' : '<div class="note">還沒有可以傳簡訊的緊急聯絡人，會改用手機的分享功能。可以到設定新增緊急聯絡人。</div>'}
       ${police ? `<div class="note" style="display:flex;justify-content:space-between;align-items:center;gap:10px"><span>最近的派出所：<b>${esc(police.name)}</b>（約 ${police.distance_m} 公尺）</span>${ptel ? `<a href="tel:${ptel}" style="color:${STEEL};font-weight:700;white-space:nowrap">撥打</a>` : ''}</div>` : ''}
       <button class="ghost full" data-act="sosClose">關閉</button>
     </div>`;
@@ -1016,7 +1176,7 @@ function renderOverlay() {
     html += `<div class="scrim"></div><div class="center"><div class="modal c">
       <div class="check" style="width:56px;height:56px">${svg(ICON.check, 30)}</div>
       <div class="t2" style="font-size:26px;margin-top:6px">已抵達${esc(d.name)}</div>
-      <div class="body">${S.nav.arrivedAt} ${S.nav.viaFence ? '進入校園範圍' : '抵達目的地'}。要告訴家人你平安到了嗎？</div>
+      <div class="body">${S.nav.arrivedAt} ${S.nav.viaFence ? '進入校園範圍' : '抵達目的地'}。${S.nav.sharedWith ? `已自動通知 ${esc(S.nav.sharedWith.join('、'))}。` : '要告訴家人你平安到了嗎？'}</div>
       <button class="fill" data-act="arrivedShare">${svg(ICON.msg, 20)}傳訊息給家人</button>
       <button class="ghost full" data-act="finish">完成</button>
     </div></div>`;
@@ -1026,7 +1186,8 @@ function renderOverlay() {
   if (S.panel === 'settings') html += settingsHtml();
   if (S.panel === 'place') html += placeHtml();
   if (S.panel === 'placeConfirm') html += placeConfirmHtml();
-  if (S.contactEdit) html += contactHtml();
+  if (S.invite) html += inviteHtml();
+  if (S.sharePick) html += sharePickHtml();
   $('overlay').innerHTML = html;
   if (S.panel === 'edit') { renderEditList(); renderEditFocus(); }
   if (S.panel === 'place') renderPlaceList();
@@ -1097,7 +1258,10 @@ function accountHtml() {
       <div class="opt"><span class="tx"><b>尚未登入</b><span>登入後，常用地點與緊急聯絡人會存在帳號裡，換手機也不會不見</span></span>
         <a class="chip" href="auth.html" style="text-decoration:none;color:inherit">登入／註冊</a></div></div></div>`;
   }
-  const status = a.syncing ? '同步中…' : a.error ? '同步失敗，資料暫存在這支手機' : '常用地點與聯絡人已同步到帳號';
+  // 同步失敗時說明原因（Firestore 錯誤碼）
+  const why = { 'permission-denied': 'Firestore 存取規則尚未發布或不允許', unavailable: '網路連線中斷',
+    'not-found': 'Firestore 資料庫尚未建立', 'failed-precondition': 'Firestore 資料庫尚未建立', 'invalid-argument': '資料格式不符' }[a.error];
+  const status = a.syncing ? '同步中…' : a.error ? `同步失敗（${why || a.error}），資料暫存在這支手機` : '常用地點與聯絡人已同步到帳號';
   return `<div style="display:flex;flex-direction:column;gap:8px"><div class="section-k">帳號</div><div class="box">
     <div class="contact"><span class="ini">${esc(accountInitial())}</span>
       <span style="flex:1;min-width:0;display:flex;flex-direction:column"><b class="ellip" style="font-size:15px">${esc(a.name || '（尚未設定稱呼）')}</b>
@@ -1110,12 +1274,7 @@ function settingsHtml() {
   return `<div class="page" style="gap:20px">
     <div class="pagehead"><button class="ibtn" data-act="close">${svg(ICON.back, 20)}</button><div class="t2" style="font-size:24px">設定</div></div>
     ${accountHtml()}
-    <div style="display:flex;flex-direction:column;gap:8px"><div class="section-k">緊急聯絡人</div><div class="box">
-      ${P.contacts.map(c => `<div class="contact"><span class="ini">${esc(c.name.slice(0, 1))}</span>
-        <span style="flex:1;min-width:0;display:flex;flex-direction:column"><b class="ellip" style="font-size:15px">${esc(c.name)}</b><span class="sub small">${esc(c.phone)}</span></span>
-        <button data-act="editContact" data-arg="${c.id}" class="ibtn" style="border:0">${svg(ICON.edit)}</button></div>`).join('')}
-      <button class="opt" data-act="editContact" data-arg="new" style="color:${STEEL};font-weight:700;font-size:14px"><span class="ini" style="background:none;border:1px dashed var(--color-accent-500);font-weight:400;font-size:18px">+</span>新增聯絡人</button>
-    </div><div class="sub small">分享行程與求救時，會用手機的簡訊傳給這些人。</div></div>
+    ${contactsHtml()}
     <div style="display:flex;flex-direction:column;gap:8px"><div class="section-k">常用地點</div><div class="box">
       ${homePlace() ? '' : `<div class="contact"><span class="ini">家</span><span style="flex:1;min-width:0;display:flex;flex-direction:column"><b style="font-size:15px">家</b><span class="sub small">尚未設定</span></span>
         <button class="chip" data-act="placeEdit" data-arg="home">設定</button></div>`}
@@ -1191,16 +1350,61 @@ function placeConfirmHtml() {
   </div>`;
 }
 
-function contactHtml() {
-  const e = S.contactEdit;
-  return `<div class="scrim" style="z-index:860" data-act="closeContact"></div><div class="bottom" style="z-index:870">
-    <div class="t2">${e.id ? '編輯聯絡人' : '新增聯絡人'}</div>
-    <div><div class="sub small" style="margin-bottom:4px">稱呼</div><input class="input" data-input="cName" value="${esc(e.name)}" placeholder="例如：媽媽、阿嬤、安親班老師"></div>
-    <div><div class="sub small" style="margin-bottom:4px">手機號碼</div><input class="input" data-input="cPhone" value="${esc(e.phone)}" placeholder="09xx-xxx-xxx" inputmode="tel"></div>
-    ${e.err ? `<div style="font-size:13px;color:oklch(0.48 0.18 27)">${esc(e.err)}</div>` : ''}
-    <button class="fill" data-act="saveContact">儲存</button>
-    <div style="display:flex;gap:8px"><button class="ghost" style="flex:1;height:44px" data-act="closeContact">取消</button>
-      ${e.id ? `<button class="ghost" style="flex:1;height:44px;border-color:var(--red);${e.del ? 'background:oklch(0.52 0.19 27);color:#fff' : 'color:oklch(0.48 0.18 27)'}" data-act="delContact">${e.del ? '確定刪除？' : '刪除'}</button>` : ''}</div>
+// 緊急聯絡人：收到的邀請（確認／拒絕）、已確認的聯絡人、我送出待確認的邀請
+function contactsHtml() {
+  const SW = window.SafeWalk, C = SW.contacts || { incoming: [], outgoing: [], accepted: [] };
+  const head = '<div class="section-k">緊急聯絡人</div>';
+  const foot = '<div class="sub small">需要雙方都有 SafeWalk 帳號；對方確認後會互相加入。求救與分享行程時，會用簡訊傳給已確認、有手機號碼的聯絡人。</div>';
+  if (!SW.account) {
+    return `<div style="display:flex;flex-direction:column;gap:8px">${head}<div class="box">
+      <div class="opt"><span class="tx"><b>登入後才能新增緊急聯絡人</b><span>用對方的手機號碼或 Email 送出邀請，對方確認後就會互相加入</span></span>
+        <a class="chip" href="auth.html" style="text-decoration:none;color:inherit">登入</a></div>
+      ${P.contacts.map(c => personRow(c, `<span class="sub small">${esc(c.phone || c.account || '')}</span>`, '')).join('')}
+    </div>${foot}</div>`;
+  }
+  const rm = (id, text) => `<button class="chip ${S.removing === id ? 'danger' : ''}" data-act="contactRemove" data-arg="${esc(id)}">${S.removing === id ? '確定？' : text}</button>`;
+  const rows = [
+    ...C.incoming.map(c => `<div class="contact invite-in"><span class="ini">${esc((c.name || '?').slice(0, 1))}</span>
+      <span style="flex:1;min-width:0;display:flex;flex-direction:column"><b class="ellip" style="font-size:15px">${esc(c.name || c.account)}</b>
+        <span class="sub small">想把你加為緊急聯絡人 · ${esc(c.account || '')}</span>
+        <span style="display:flex;gap:6px;margin-top:6px"><button class="chip on" data-act="inviteAccept" data-arg="${esc(c.id)}">確認</button>
+          <button class="chip" data-act="inviteDecline" data-arg="${esc(c.id)}">拒絕</button></span></span></div>`),
+    ...C.accepted.map(c => personRow(c, `<span class="sub small">${esc(c.phone || c.account || '')}</span>
+        ${c.phone ? '' : '<span class="sub small" style="color:oklch(0.48 0.18 27)">對方沒有綁定手機，求救簡訊傳不到</span>'}`, rm(c.id, '解除'))),
+    ...C.outgoing.map(c => personRow(c, `<span class="sub small">${c.status === 'declined' ? '<b style="color:oklch(0.48 0.18 27)">對方已拒絕</b>' : '<span class="badge">待對方確認</span>'} ${esc(c.account || '')}</span>`,
+        rm(c.id, c.status === 'declined' ? '移除' : '取消'))),
+  ];
+  return `<div style="display:flex;flex-direction:column;gap:8px">${head}<div class="box">
+    ${SW.contacts && !SW.contacts.ready ? '<div class="opt"><span class="tx"><span>讀取中…</span></span></div>' : rows.join('')}
+    <button class="opt" data-act="invOpen" style="color:${STEEL};font-weight:700;font-size:14px"><span class="ini" style="background:none;border:1px dashed var(--color-accent-500);font-weight:400;font-size:18px">+</span>新增緊急聯絡人</button>
+  </div>${foot}</div>`;
+}
+const personRow = (c, detail, action) => `<div class="contact"><span class="ini">${esc((c.name || '?').slice(0, 1))}</span>
+  <span style="flex:1;min-width:0;display:flex;flex-direction:column"><b class="ellip" style="font-size:15px">${esc(c.name || c.account)}</b>${detail}</span>${action}</div>`;
+
+function sharePickHtml() {
+  const sp = S.sharePick, list = window.SafeWalk.contacts.accepted, n = sp.sel.size;
+  return `<div class="scrim" style="z-index:860" data-act="shareCancel"></div><div class="bottom" style="z-index:870">
+    <div class="t2">要分享這次行程給誰？</div>
+    <div class="sub">勾選的人可以即時看到你的位置，抵達時會收到通知。</div>
+    <div class="box">${list.map(c => `<button class="opt" data-act="shareToggle" data-arg="${esc(c.uid)}">
+      <span class="ini">${esc((c.name || '?').slice(0, 1))}</span><span class="tx"><b>${esc(c.name || c.account)}</b><span>${esc(c.phone || c.account || '')}</span></span>
+      <span class="checkbox ${sp.sel.has(c.uid) ? 'on' : ''}"></span></button>`).join('')}</div>
+    <button class="fill" data-act="${n ? 'shareGo' : 'shareSkip'}">${svg(ICON.nav, 18)}${n ? `開始導航並分享給 ${n} 人` : '開始導航（不分享）'}</button>
+    ${n ? '<button class="ghost full" data-act="shareSkip">這次不分享，直接開始</button>' : ''}
+  </div>`;
+}
+
+function inviteHtml() {
+  const inv = S.invite;
+  return `<div class="scrim" style="z-index:860" data-act="invClose"></div><div class="bottom" style="z-index:870">
+    <div class="t2">新增緊急聯絡人</div>
+    <div class="sub">輸入對方註冊 SafeWalk 用的手機號碼或 Email。送出後對方會收到邀請，確認後你們就會互相成為緊急聯絡人。</div>
+    <input class="input" id="invQ" data-input="invQ" value="${esc(inv.q)}" placeholder="0912345678 或 name@example.com" autocomplete="off">
+    ${inv.msg ? `<div class="${inv.ok ? 'note' : 'err'}">${esc(inv.msg)}</div>` : ''}
+    ${inv.notFound ? `<button class="ghost full" data-act="invShare">${svg(ICON.share)}傳註冊連結給對方</button>` : ''}
+    <button class="fill ${inv.busy ? 'dis' : ''}" data-act="invSend">${inv.busy ? '送出中…' : '送出邀請'}</button>
+    <button class="ghost full" data-act="invClose">取消</button>
   </div>`;
 }
 
