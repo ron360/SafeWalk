@@ -581,7 +581,8 @@ function onFix(pos) {
   S.gps = p;
   const n = S.nav;
   if (!n || n.timer) return drawMe();
-  n.gps = 'ok'; n.me = p;
+  if (n.gps !== 'ok') { n.gps = 'ok'; renderSheet(); }  // 收到定位後拿掉「正在取得 GPS」等提示
+  n.me = p;
   const q = project(n.pts, n.cum, p);
   if (q.d > OFF_ROUTE_M) {
     if (++n.off >= 3 && !n.rerouting && Date.now() >= (n.retryAt || 0)) return reroute(p);
@@ -1145,9 +1146,8 @@ function renderSheet() {
         <div class="sub"><span id="navMeters">${Math.round((n.total - n.pos) / 10) * 10}</span> 公尺 · <span id="navEta">${eta(remainMin())}</span> 抵達 · ${esc(label)}</div></div>
         <button class="iconbtn ${P.voice ? 'on' : ''}" data-act="toggleVoice" title="語音">${svg(ICON.speaker + (P.voice ? '<path d="M16 9a5 5 0 0 1 0 6"/><path d="M19.4 18.4a9 9 0 0 0 0-12.8"/>' : '<path d="m22 9-6 6"/><path d="m16 9 6 6"/>'), 22)}</button>
       </div>
-      <div class="gpsstate"><i class="${gps[0]}"></i>${gps[1]}${n.gps !== 'ok' && n.gps !== 'sim' ? '<button data-act="simulate">模擬步行</button>' : ''}</div>
+      ${n.gps === 'ok' ? '' : `<div class="gpsstate"><i class="${gps[0]}"></i>${gps[1]}${n.gps !== 'sim' ? '<button data-act="simulate">模擬步行</button>' : ''}</div>`}
       ${navigator.onLine === false ? `<div class="gpsstate"><i class="warn"></i>沒有網路：${n.corridor ? '偏離路線時會用手機裡的離線路網重新規劃' : '請沿原路線前進'}${S.share ? '，位置會在恢復連線後補傳' : ''}</div>` : ''}
-      ${S.share ? `<div class="gpsstate"><i class="on live"></i>即時分享給 ${esc(S.share.names.join('、'))}</div>` : ''}
       <div class="btns"><button class="ghost" style="flex:1" data-act="endNav">結束導航</button></div>`;
   } else if (S.view === 'routes') {
     sh.innerHTML = `<button class="grab" data-act="toggleSheet" title="展開／收合"></button>` + routesSheet();
