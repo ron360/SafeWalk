@@ -190,6 +190,9 @@ SW.startTrip = async (info, viewers) => {
     return tripId;
   } catch (e) { console.warn('建立行程分享失敗', e); SW.toast('無法分享行程：' + fsError(e)); return null; }
 };
+// 重新整理後繼續導航：接回原本那一筆行程，不另外建立
+SW.currentTrip = () => tripId;
+SW.resumeTrip = id => { tripId = id; };
 // 更新位置或狀態（app.js 會節流，大約每 10 秒或走 30 公尺一次）
 SW.updateTrip = patch => {
   if (!tripId) return;

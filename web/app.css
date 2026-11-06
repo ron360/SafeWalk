@@ -122,6 +122,7 @@ input { font: inherit; color: inherit; }
 .gpsstate { display: flex; align-items: center; gap: 8px; font-size: 13px; border: 1px solid var(--color-divider); padding: 9px 12px; }
 .gpsstate i { width: 8px; height: 8px; border-radius: 50%; background: #b7b7ba; flex: none; }
 .gpsstate i.on { background: var(--steel); }
+.gpsstate i.warn { background: oklch(0.72 0.16 65); }
 .gpsstate button { margin-left: auto; color: var(--steel); font-weight: 700; }
 
 /* 地圖標記 */

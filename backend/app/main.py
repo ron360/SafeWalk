@@ -10,16 +10,20 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from .address import address_label, parse_partial
 from .daylight import is_night
 from .explain import explain
+from pydantic import BaseModel, Field
+
 from .risk import MODE_LABELS
-from .routing import connect, plan_all
+from .routing import connect, corridor, plan_all
 
 app = FastAPI(title="SafeWalk API", version="0.1.0")
+app.add_middleware(GZipMiddleware, minimum_size=1000)  # 路網、路線 JSON 壓縮後約剩 1/5
 WEB = Path(__file__).resolve().parents[2] / "web"
 
 
@@ -39,6 +43,22 @@ def routes(from_lat: float, from_lon: float, to_lat: float, to_lon: float,
         "routes": [{**r, "label": MODE_LABELS[mode], "explanation": explain(r, base)}
                    for mode, r in result.items() if r],
     }
+
+
+class CorridorIn(BaseModel):
+    coords: list[tuple[float, float]] = Field(..., min_length=2, max_length=5000, description="路線座標 [[lon, lat], …]")
+    mode: Literal["fastest", "balanced", "friendly"] = "friendly"
+    night: bool = False
+    lam: float = Field(0, ge=0, le=10, description="原路線使用的 λ")
+    radius_m: int = Field(300, ge=50, le=500)
+
+
+@app.post("/corridor")
+def corridor_api(body: CorridorIn):
+    """離線導航用：路線周圍 radius_m 內的路網（含與原路線相同的成本）、事故熱點、超商、派出所。
+    開始導航時下載存在手機，導航途中斷線又偏離路線時，前端用它自行重新規劃。"""
+    with connect() as conn:
+        return corridor(conn, [list(c) for c in body.coords], body.mode, body.night, body.lam, body.radius_m)
 
 
 @app.get("/safe-spots")

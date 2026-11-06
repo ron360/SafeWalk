@@ -151,6 +151,40 @@ def pick_lambda(conn, start, end, mode, night, nodes, limit_m):
     return lambdas[-1]
 
 
+# 離線導航：路線周圍的小範圍路網與沿線據點，前端存在手機，斷網時用來重新規劃
+CORRIDOR_SQL = """
+WITH line AS (SELECT ST_SetSRID(ST_GeomFromGeoJSON(%(line)s), 4326) AS g),
+e AS (
+    SELECT e.id, e.source, e.target, e.length_m, e.name, e.highway, e.geom, __COST__ AS cost
+    FROM routing.edges e, line
+    WHERE e.geom && ST_Expand(line.g, %(deg)s) AND ST_DWithin(e.geom::geography, line.g::geography, %(r)s)
+)
+SELECT
+    (SELECT json_agg(json_build_object(
+        's', source, 't', target, 'c', round(cost::numeric, 1), 'l', round(length_m::numeric, 1),
+        'n', name, 'h', highway, 'g', ST_AsGeoJSON(geom, 6)::json -> 'coordinates') ORDER BY id) FROM e) AS edges,
+    (SELECT json_object_agg(n.id, json_build_array(round(ST_X(n.geom)::numeric, 6), round(ST_Y(n.geom)::numeric, 6)))
+       FROM routing.nodes n WHERE n.id IN (SELECT source FROM e UNION SELECT target FROM e)) AS nodes,
+    (SELECT json_agg(json_build_object('lon', ST_X(h.geom), 'lat', ST_Y(h.geom), 'n', h.n))
+       FROM routing.accident_hotspots h, line
+       WHERE h.geom && ST_Expand(line.g, %(deg)s) AND ST_DWithin(h.geom::geography, line.g::geography, %(r)s)) AS hotspots,
+    (SELECT json_agg(json_build_object('brand', s.brand, 'name', s.name, 'lon', ST_X(s.geom), 'lat', ST_Y(s.geom)))
+       FROM opendata.stores s, line
+       WHERE s.geom && ST_Expand(line.g, %(deg)s) AND ST_DWithin(s.geom::geography, line.g::geography, %(r)s)) AS stores,
+    (SELECT json_agg(json_build_object('name', p.name, 'phone', p.phone, 'lon', ST_X(p.geom), 'lat', ST_Y(p.geom)))
+       FROM opendata.police p, line
+       WHERE p.geom && ST_Expand(line.g, %(deg)s) AND ST_DWithin(p.geom::geography, line.g::geography, %(r)s)) AS police
+"""
+
+
+def corridor(conn, coords, mode, night, lam, radius_m):
+    """coords 為路線座標 [[lon, lat], …]；路段成本與原路線使用相同的模式與 λ，離線重算的結果才一致。"""
+    sql = CORRIDOR_SQL.replace("__COST__", cost_sql(mode, night, lam))
+    line = json.dumps({"type": "LineString", "coordinates": coords})
+    row = conn.execute(sql, {"line": line, "r": radius_m, "deg": radius_m / 85000}).fetchone()
+    return {k: row[k] or ([] if k != "nodes" else {}) for k in ("edges", "nodes", "hotspots", "stores", "police")}
+
+
 def plan_all(conn, start, end, night=False):
     nodes = (nearest_node(conn, *start), nearest_node(conn, *end))
     fastest = plan(conn, start, end, "fastest", night, nodes=nodes)

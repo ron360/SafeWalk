@@ -127,10 +127,16 @@ function eta(minutes) { const d = S.nav ? new Date() : departDate(); d.setMinute
 const isoLocal = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 
 /* ---------- API ---------- */
-async function api(path, params) {
+// body 有值時用 POST 送 JSON；timeout（毫秒）到了還沒回應就當成連不上
+async function api(path, params, { body, timeout } = {}) {
   let res;
-  try { res = await fetch(API + path + '?' + new URLSearchParams(params)); }
-  catch (e) { throw new Error('無法連線到伺服器，請確認網路或稍後再試'); }
+  const ctl = timeout ? new AbortController() : null, timer = ctl && setTimeout(() => ctl.abort(), timeout);
+  try {
+    res = await fetch(API + path + (params ? '?' + new URLSearchParams(params) : ''), body
+      ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: ctl && ctl.signal }
+      : { signal: ctl && ctl.signal });
+  } catch (e) { throw new Error('無法連線到伺服器，請確認網路或稍後再試'); }
+  finally { clearTimeout(timer); }
   if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || res.statusText);
   return res.json();
 }
@@ -547,13 +553,15 @@ function setNavRoute(route) {
   Object.assign(n, { route, pts, cum, total: cum[cum.length - 1], pos: 0, me: pts[0], prompts: buildPrompts(route, n.dest), fired: 0, off: 0 });
 }
 // viewers：這次要分享的緊急聯絡人 uid；沒給且已在分享中（例如改去安心據點）就沿用並更新目的地
-function startNav(route, key, dest, viewers) {
+// saved：從手機裡存的行程繼續導航（重新整理或關掉頁面後）
+function startNav(route, key, dest, viewers, saved) {
   stopNav();
-  S.nav = { key, dest, caption: '', warn: false, gps: gpsError || (S.gps ? 'ok' : 'waiting'), timer: null };
+  S.nav = { key, dest, caption: '', warn: false, gps: gpsError || (S.gps ? 'ok' : 'waiting'), timer: null, corridor: null };
   setNavRoute(route);
   if (S.gps) S.nav.me = S.gps;
   keepAwake(true);
-  shareStart(viewers);
+  if (saved) resumeShare(saved); else shareStart(viewers);
+  if (saved && saved.corridor) { S.nav.corridor = saved.corridor; S.nav.corridorRoute = route; saveNav(); } else loadCorridor(S.nav);
   S.view = 'nav'; S.panel = null; S.spot = null; S.arrived = false; S.follow = 'heading';
   render(); drawMap(false);
   map.setView([S.nav.me[1], S.nav.me[0]], 17);
@@ -576,7 +584,7 @@ function onFix(pos) {
   n.gps = 'ok'; n.me = p;
   const q = project(n.pts, n.cum, p);
   if (q.d > OFF_ROUTE_M) {
-    if (++n.off >= 3 && !n.rerouting) return reroute(p);
+    if (++n.off >= 3 && !n.rerouting && Date.now() >= (n.retryAt || 0)) return reroute(p);
   } else {
     n.off = 0;
     n.pos = Math.max(n.pos, q.along);  // GPS 飄移時不倒退
@@ -601,18 +609,79 @@ function startSim() {
   }, 100);
   renderSheet();
 }
+// 偏離路線：有網路就請伺服器重新規劃；沒網路（或 8 秒沒回應）就用手機裡的路網自己算
 async function reroute(p) {
   const n = S.nav;
   n.rerouting = true; n.caption = '已偏離路線，正在重新規劃…'; n.warn = false; speak('已偏離路線，重新規劃');
   renderTop();
-  try {
-    const res = await api('/routes', { from_lat: p[1], from_lon: p[0], to_lat: n.dest.lat, to_lon: n.dest.lon, night: S.night });
-    const r = res.routes.find(x => x.mode === n.key) || res.routes.find(x => x.mode === 'friendly');
-    if (S.nav === n) { setNavRoute(r); drawMap(false); if (S.share) window.SafeWalk.updateTrip({ route: n.pts }); }
-  } catch (e) { n.caption = '重新規劃失敗：' + e.message; }
+  let r = null, online = navigator.onLine !== false;
+  if (online) {
+    try {
+      const res = await api('/routes', { from_lat: p[1], from_lon: p[0], to_lat: n.dest.lat, to_lon: n.dest.lon, night: S.night }, { timeout: 8000 });
+      r = res.routes.find(x => x.mode === n.route.mode) || res.routes.find(x => x.mode === 'friendly');
+    } catch (e) { online = false; }
+  }
+  if (!r && !online) {
+    r = window.Offline && Offline.plan(n.corridor, p, [n.dest.lon, n.dest.lat], { mode: n.route.mode, lambda: n.route.lambda, label: n.route.label });
+    if (!r) {
+      // 走出下載範圍，或還沒下載完：先請使用者回到原路線，20 秒後再試
+      n.caption = n.corridor ? '目前沒有網路，已離開離線路網範圍。請先走回原路線，恢復網路後會自動重新規劃'
+                             : '目前沒有網路，無法重新規劃。請先走回原路線';
+      n.warn = true; speak('目前沒有網路，請先走回原路線');
+      n.retryAt = Date.now() + 20000;
+    }
+  }
+  if (r && S.nav === n) {
+    setNavRoute(r); n.retryAt = 0;
+    if (r.offline) { n.caption = '目前沒有網路，已用手機裡的離線路網重新規劃'; n.warn = false; }
+    drawMap(false);
+    if (S.share) window.SafeWalk.updateTrip({ route: n.pts });
+    if (r.offline) saveNav(); else loadCorridor(n);
+  }
   n.rerouting = false;
   update();
 }
+
+/* ---------- 離線備援：路線周圍的路網存在手機（offline.js） ---------- */
+// 開始導航或改走新路線時下載；失敗不影響導航，只是斷線時無法自行重新規劃
+async function loadCorridor(n) {
+  saveNav();
+  if (!window.Offline || navigator.onLine === false) return;
+  const r = n.route;
+  try {
+    const c = await api('/corridor', null, { timeout: 30000, body: {
+      coords: n.pts.map(p => [+p[0].toFixed(6), +p[1].toFixed(6)]),
+      mode: ORDER.includes(r.mode) ? r.mode : 'friendly', night: !!S.night, lam: r.lambda || 0 } });
+    if (S.nav !== n) return;
+    n.corridor = c; n.corridorRoute = r;
+    saveNav();
+  } catch (e) { console.warn('離線路網下載失敗', e); }
+}
+// 存目前的導航到手機，重新整理或關掉頁面後可以繼續
+function saveNav() {
+  const n = S.nav;
+  if (!n || !window.Offline || SIM || n.timer) return;  // 模擬步行不存
+  Offline.saveTrip({
+    route: n.route, key: n.key, dest: n.dest, night: !!S.night, corridor: n.corridor,
+    tripId: S.share && window.SafeWalk.currentTrip ? window.SafeWalk.currentTrip() : null,
+    shareNames: S.share ? S.share.names : null,
+  });
+}
+// 繼續之前的導航：行程分享也接回原本那一筆
+function resumeShare(saved) {
+  S.share = null;
+  const SW = window.SafeWalk;
+  if (!saved.tripId || !SW || !SW.resumeTrip) return;
+  SW.resumeTrip(saved.tripId);
+  S.share = { names: saved.shareNames || [] };
+  shareLast = { at: 0, p: null };
+}
+addEventListener('online', () => {
+  if (!S.nav) return;
+  if (S.nav.route.offline && S.nav.corridorRoute !== S.nav.route) loadCorridor(S.nav);  // 離線時改過路線：補下載新路線周圍
+  renderSheet();
+});
+addEventListener('offline', () => { if (S.nav) renderSheet(); });
 function stopNav() {
   const n = S.nav;
   if (n && n.timer) clearInterval(n.timer);
@@ -652,6 +721,7 @@ function shareStart(viewers) {
   SW.startTrip(tripInfo(), viewers).then(id => {
     if (!id || !S.nav) return;
     S.share = { names }; shareLast = { at: Date.now(), p: S.nav.me };
+    saveNav();
     renderSheet();
   });
 }
@@ -696,12 +766,14 @@ function arrive(viaFence) {
   S.arrived = true; n.viaFence = viaFence; n.arrivedAt = hhmm(new Date());
   n.sharedWith = S.share ? S.share.names : null;
   shareStatus('arrived', { remainMin: 0 }); S.share = null;
+  if (window.Offline) Offline.clearTrip();
   speak('已抵達' + n.dest.name + (n.sharedWith ? '，已通知家人' : ''));
   render();
 }
 function endNav() {
   stopNav();
   shareStatus('ended'); S.share = null;
+  if (window.Offline) Offline.clearTrip();
   S.nav = null; S.view = S.routes ? 'routes' : 'home'; S.arrived = false; S.panel = null; S.follow = 'off';
   map.setBearing(0);
   render(); drawMap(true);
@@ -803,6 +875,18 @@ const A = {
   shareTrip: () => shareText(tripText()),
   simulate: () => { if (S.nav) startSim(); },
   endNav, finish: endNav,
+  resumeNav: () => {
+    const t = S.resume; S.resume = null; S.panel = null;
+    S.night = t.night; S.to = t.dest;
+    startNav(t.route, t.key, t.dest, null, t);
+  },
+  resumeSkip: () => {
+    const t = S.resume; S.resume = null; S.panel = null;
+    const SW = window.SafeWalk;
+    if (t.tripId && SW && SW.resumeTrip) { SW.resumeTrip(t.tripId); SW.updateTrip({ status: 'ended' }); }
+    Offline.clearTrip();
+    renderOverlay();
+  },
   toggleVoice: () => { if (P.voice) try { speechSynthesis.cancel(); } catch (e) { /* noop */ } P.voice = !P.voice; savePrefs(); renderSheet(); },
   openLayers: () => { S.panel = 'layers'; S.spot = null; renderOverlay(); },
   close: () => { S.panel = null; S.spot = null; S.invite = null; S.removing = null; render(); },
@@ -1068,6 +1152,7 @@ function renderSheet() {
         <button class="iconbtn ${P.voice ? 'on' : ''}" data-act="toggleVoice" title="語音">${svg(ICON.speaker + (P.voice ? '<path d="M16 9a5 5 0 0 1 0 6"/><path d="M19.4 18.4a9 9 0 0 0 0-12.8"/>' : '<path d="m22 9-6 6"/><path d="m16 9 6 6"/>'), 22)}</button>
       </div>
       <div class="gpsstate"><i class="${gps[0]}"></i>${gps[1]}${n.gps !== 'ok' && n.gps !== 'sim' ? '<button data-act="simulate">模擬步行</button>' : ''}</div>
+      ${navigator.onLine === false ? `<div class="gpsstate"><i class="warn"></i>沒有網路：${n.corridor ? '偏離路線時會用手機裡的離線路網重新規劃' : '請沿原路線前進'}${S.share ? '，位置會在恢復連線後補傳' : ''}</div>` : ''}
       ${S.share ? `<div class="gpsstate"><i class="on live"></i>即時分享給 ${esc(S.share.names.join('、'))}</div>` : ''}
       <div class="btns"><button class="ghost" style="flex:1" data-act="shareTrip">${svg(ICON.msg)}傳簡訊給家人</button><button class="ghost" style="flex:1" data-act="endNav">結束導航</button></div>`;
   } else if (S.view === 'routes') {
@@ -1182,6 +1267,15 @@ function renderOverlay() {
     </div></div>`;
   }
 
+  if (S.panel === 'resume' && S.resume) {
+    const t = S.resume;
+    html += `<div class="scrim"></div><div class="bottom">
+      <div class="t2">繼續剛才的導航？</div>
+      <div class="sub">前往 <b>${esc(t.dest.name)}</b> · ${esc(STYLE[t.key] ? t.route.label + '路線' : '前往安心據點')}${t.shareNames && t.shareNames.length ? ` · 分享給 ${esc(t.shareNames.join('、'))}` : ''}</div>
+      <button class="fill" data-act="resumeNav">${svg(ICON.nav, 20)}繼續導航</button>
+      <button class="ghost full" data-act="resumeSkip">不用了</button>
+    </div>`;
+  }
   if (S.panel === 'edit') html += editHtml();
   if (S.panel === 'settings') html += settingsHtml();
   if (S.panel === 'place') html += placeHtml();
@@ -1414,6 +1508,11 @@ addEventListener('resize', () => { renderFabs(); renderSheet(); });
 (async function init() {
   if (homePlace()) S.from = savedEndpoint(homePlace());
   render();
+  // 斷網也能開啟頁面（sw.js 把網頁檔案存在手機）
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(e => console.warn('離線功能無法啟用', e));
+  // 上次導航還沒結束（重新整理、關掉頁面）：問要不要繼續
+  const saved = window.Offline && !SIM && await Offline.loadTrip();
+  if (saved && !S.nav) { S.resume = saved; S.panel = 'resume'; renderOverlay(); }
   try { const me = await myLocationPlace(); S.from = me; map.setView([me.lat, me.lon], 16); startWatch(); }
   catch (e) {
     if (e.outside) toast(OUTSIDE_MSG);  // 地圖留在臺北市
