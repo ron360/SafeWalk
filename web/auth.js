@@ -90,13 +90,10 @@ function render() {
       <button class="ghost full" data-a="guest">先不登入，直接使用</button>`;
   } else if (V.view === 'register') {
     body = brand + `<div class="t2">建立帳號</div>` + formError() + `
-      ${field('name', '稱呼', 'text', '例如：小安', '家人收到通知時會顯示這個名字')}
-      ${field('account', 'Email 或手機號碼', 'text', 'name@example.com 或 0912345678', '用來登入；使用手機號碼時，會先傳簡訊驗證碼確認號碼')}
+      ${field('name', '稱呼', 'text', '')}
+      ${field('account', 'Email 或手機號碼', 'text', '')}
       ${field('password', '密碼', 'password', '至少 8 個字元', '至少 8 個字元，需包含英文與數字')}
       ${field('password2', '再次輸入密碼', 'password', '再輸入一次密碼')}
-      <label class="agree"><input type="checkbox" data-f="agree" ${V.values.agree ? 'checked' : ''}>
-        <span>我已閱讀並同意<button class="linkbtn" data-a="noop">服務條款</button>與<button class="linkbtn" data-a="noop">隱私權政策</button>（位置資料只用於路線與通知家人）</span></label>
-      ${V.errors.agree ? `<div class="bad" style="margin-top:-10px">${esc(V.errors.agree)}</div>` : ''}
       ${btn('register', '建立帳號')}
       <div class="or">或</div>
       <button class="google" data-a="go" data-v="smsReg">${PHONE_IC}使用手機號碼註冊</button>
@@ -106,11 +103,8 @@ function render() {
     body = brand + `
       <div class="t2">使用手機號碼註冊</div>
       <div class="hint">不用設定密碼，之後用手機簡訊驗證碼登入。</div>` + formError() + `
-      ${field('name', '稱呼', 'text', '例如：小安', '家人收到通知時會顯示這個名字')}
+      ${field('name', '稱呼', 'text', '')}
       ${field('phone', '手機號碼', 'tel', '0912345678', '會傳 6 位數簡訊驗證碼，確認號碼是你的')}
-      <label class="agree"><input type="checkbox" data-f="agree" ${V.values.agree ? 'checked' : ''}>
-        <span>我已閱讀並同意<button class="linkbtn" data-a="noop">服務條款</button>與<button class="linkbtn" data-a="noop">隱私權政策</button>（位置資料只用於路線與通知家人）</span></label>
-      ${V.errors.agree ? `<div class="bad" style="margin-top:-10px">${esc(V.errors.agree)}</div>` : ''}
       ${btn('smsRegister', '傳送驗證碼')}
       <button class="ghost full" data-a="go" data-v="register">使用其他方式註冊</button>`;
   } else if (V.view === 'forgot') {
@@ -170,7 +164,6 @@ function validate(names) {
     else if (pw.length < 8 || !/[A-Za-z]/.test(pw) || !/\d/.test(pw)) e.password = '密碼至少 8 個字元，且需包含英文與數字';
   }
   if (names.includes('password2') && v.password2 !== v.password) e.password2 = '兩次輸入的密碼不一樣';
-  if (names.includes('agree') && !v.agree) e.agree = '請先同意服務條款與隱私權政策';
   V.errors = e;
   return !Object.keys(e).length;
 }
@@ -234,7 +227,7 @@ const ACT = {
     });
   },
   register: () => {
-    if (!validate(['name', 'account', 'password', 'password2', 'agree'])) return render();
+    if (!validate(['name', 'account', 'password', 'password2'])) return render();
     const a = V.values.account.trim(), name = V.values.name.trim();
     if (accountKind(a) === 'phone') return run(() => sendCode(phoneDigits(a), 'register'));
     run(async () => {
@@ -255,7 +248,7 @@ const ACT = {
     });
   },
   sendSms: () => validate(['phone']) ? run(() => sendCode(phoneDigits(V.values.phone), 'login')) : render(),
-  smsRegister: () => validate(['name', 'phone', 'agree']) ? run(() => sendCode(phoneDigits(V.values.phone), 'smsReg')) : render(),
+  smsRegister: () => validate(['name', 'phone']) ? run(() => sendCode(phoneDigits(V.values.phone), 'smsReg')) : render(),
   resend: () => run(() => sendCode(V.code.phone, V.code.purpose)),
   verify: () => {
     if (!validate(['code'])) return render();
