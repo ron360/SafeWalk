@@ -405,7 +405,7 @@ let searchT = null;
 function openEdit(field) {
   clearPin();
   S.edit = { field, from: S.from ? S.from.name : '', to: S.to ? S.to.name : '', fromSel: S.from, toSel: S.to, results: [], msg: '' };
-  S.panel = 'edit'; S.spot = null; renderOverlay();
+  S.panel = 'edit'; S.spot = null; S.sharePick = null; renderOverlay();
   const el = $(field === 'from' ? 'inFrom' : 'inTo');
   if (el) { el.focus(); el.select(); }
 }
@@ -792,11 +792,6 @@ async function shareText(text) {
   try { await navigator.clipboard.writeText(text); toast('已複製，可以貼到 LINE 傳給家人'); }
   catch (e) { toast('請先在設定新增緊急聯絡人'); }
 }
-function tripText() {
-  const r = currentRoute(), p = mePos() || [S.from.lon, S.from.lat];
-  const label = S.nav && !STYLE[S.nav.key] ? '前往據點' : r.label;
-  return `我出發去${(S.nav ? S.nav.dest : S.to).name}了，走「${label}」路線，預計 ${eta(S.nav ? remainMin() : r.minutes)} 到。目前位置：${mapLink(p)}`;
-}
 
 /* ---------- SOS ---------- */
 let holdT = null;
@@ -832,8 +827,8 @@ function sosText() {
 /* ---------- 動作 ---------- */
 const A = {
   openEdit, back: () => { S.panel = null; S.picking = null; render(); },
-  clearTrip: () => { S.to = null; S.routes = null; S.view = 'home'; S.error = ''; S.spots = []; S.hotspots = []; render(); drawMap(false); },
-  swapTrip: () => { [S.from, S.to] = [S.to, S.from]; if (S.from && S.to) loadRoutes(); else render(); },
+  clearTrip: () => { S.sharePick = null; S.to = null; S.routes = null; S.view = 'home'; S.error = ''; S.spots = []; S.hotspots = []; render(); drawMap(false); },
+  swapTrip: () => { S.sharePick = null; [S.from, S.to] = [S.to, S.from]; if (S.from && S.to) loadRoutes(); else render(); },
   focus: f => { S.edit.field = f; renderEditFocus(); searchPlaces(); },
   pick: i => choosePlace(S.edit.field, i >= 100 ? P.recent[i - 100] : S.edit.results[i]),
   myLoc: () => pickMyLocation(S.edit.field),
@@ -872,7 +867,6 @@ const A = {
     render(); drawMap(true);
   },
   closeFamily: () => { S.family = null; S.view = S.prevView || 'home'; map.setBearing(0); render(); drawMap(true); },
-  shareTrip: () => shareText(tripText()),
   simulate: () => { if (S.nav) startSim(); },
   endNav, finish: endNav,
   resumeNav: () => {
@@ -1154,7 +1148,7 @@ function renderSheet() {
       <div class="gpsstate"><i class="${gps[0]}"></i>${gps[1]}${n.gps !== 'ok' && n.gps !== 'sim' ? '<button data-act="simulate">模擬步行</button>' : ''}</div>
       ${navigator.onLine === false ? `<div class="gpsstate"><i class="warn"></i>沒有網路：${n.corridor ? '偏離路線時會用手機裡的離線路網重新規劃' : '請沿原路線前進'}${S.share ? '，位置會在恢復連線後補傳' : ''}</div>` : ''}
       ${S.share ? `<div class="gpsstate"><i class="on live"></i>即時分享給 ${esc(S.share.names.join('、'))}</div>` : ''}
-      <div class="btns"><button class="ghost" style="flex:1" data-act="shareTrip">${svg(ICON.msg)}傳簡訊給家人</button><button class="ghost" style="flex:1" data-act="endNav">結束導航</button></div>`;
+      <div class="btns"><button class="ghost" style="flex:1" data-act="endNav">結束導航</button></div>`;
   } else if (S.view === 'routes') {
     sh.innerHTML = `<button class="grab" data-act="toggleSheet" title="展開／收合"></button>` + routesSheet();
   } else sh.innerHTML = '';
@@ -1177,8 +1171,7 @@ function routesSheet() {
   const r = S.routes[S.mode], st = STYLE[S.mode];
   const tabs = ORDER.map(m => `<button class="${m === S.mode ? 'on' : ''}" style="border-bottom-color:${m === S.mode ? STYLE[m].stroke : 'transparent'}" data-act="tab" data-arg="${m}">
       <span class="nm" style="color:${STYLE[m].text}">${S.routes[m].label}</span><span class="mn">${Math.round(S.routes[m].minutes)}<small> 分鐘</small></span></button>`).join('');
-  const start = `<div class="btns"><button class="primary" data-act="start">${svg(ICON.nav)}開始導航</button>
-      <button class="ghost" data-act="shareTrip">${svg(ICON.share)}分享</button></div>`;
+  const start = `<div class="btns"><button class="primary" data-act="start">${svg(ICON.nav)}開始導航</button></div>`;
   if (S.sheetMin) return `<div class="tabs">${tabs}</div>` + start;
   const spots = (r.stores || []).length + (r.police || []).length;
   const metrics = [['事故熱點', r.hotspots, r.hotspots ? RED : ''], ['路燈', r.streetlights], ['監視器', r.cctv], ['安心據點', spots]]
@@ -1280,7 +1273,8 @@ function renderOverlay() {
   if (S.panel === 'place') html += placeHtml();
   if (S.panel === 'placeConfirm') html += placeConfirmHtml();
   if (S.invite) html += inviteHtml();
-  if (S.sharePick) html += sharePickHtml();
+  // 只在路線畫面、沒有開其他頁面時顯示（寬螢幕沒有遮罩，使用者可能直接去改起訖點）
+  if (S.sharePick && S.view === 'routes' && !S.panel) html += sharePickHtml();
   $('overlay').innerHTML = html;
   if (S.panel === 'edit') { renderEditList(); renderEditFocus(); }
   if (S.panel === 'place') renderPlaceList();
