@@ -55,6 +55,7 @@ const S = {
   view: 'home', panel: null, spot: null, picking: null, sheetMin: false,
   edit: { field: 'to', from: '', to: '', fromSel: null, toSel: null, results: [], msg: '' },
   nearOnly: false,
+  near: null,     // 還沒查路線時，目前位置 500 公尺內的據點與事故熱點：{ center, spots, hotspots }
   placeEdit: null,  // 常用地點編輯中的資料
   nav: null, arrived: false, toast: null,
   invite: null,     // 新增緊急聯絡人：{ q, msg, ok, notFound, busy }
@@ -177,6 +178,28 @@ async function loadContext() {
     .filter(h => lines.some(([pts, cum]) => project(pts, cum, h.p).d < 150));
 }
 
+// 還沒查路線時：目前位置 500 公尺內的派出所、超商與事故熱點；走超過 150 公尺再重新抓
+const NEAR_M = 500, NEAR_REFRESH_M = 150;
+let nearLoading = false;
+async function loadNear(p) {
+  if (nearLoading || (S.near && dist(S.near.center, p) < NEAR_REFRESH_M)) return;
+  nearLoading = true;
+  try {
+    const dx = NEAR_M / KX, dy = NEAR_M / KY;
+    const [spots, ov] = await Promise.all([
+      api('/safe-spots', { lat: p[1], lon: p[0], radius_m: NEAR_M, limit: 200 }),
+      api('/overlays', { min_lon: p[0] - dx, min_lat: p[1] - dy, max_lon: p[0] + dx, max_lat: p[1] + dy }),
+    ]);
+    S.near = {
+      center: p,
+      spots: spots.map((x, i) => ({ ...x, id: 'n' + i })),
+      hotspots: ov.accident_hotspots.map(h => ({ n: h.n, p: h.geometry.coordinates })).filter(h => dist(h.p, p) <= NEAR_M),
+    };
+    if (!S.routes && !S.nav && S.view !== 'family') drawMap();
+  } catch (e) { /* 沒網路或伺服器休眠：下次定位再試 */ }
+  nearLoading = false;
+}
+
 /* ---------- 定位 ---------- */
 function getPosition() {
   return new Promise((resolve, reject) => {
@@ -238,7 +261,7 @@ function clearPin() { S.pin = null; drawPin(); }
 function currentRoute() { return S.nav ? S.nav.route : S.routes && S.routes[S.mode]; }
 function spotDistances() {
   const r = currentRoute();
-  if (!r) return S.spots;
+  if (!r) return S.near ? S.near.spots : [];
   const pts = lineOf(r), cum = cumulative(pts);
   return S.spots.map(s => ({ ...s, toRoute: Math.round(project(pts, cum, [s.lon, s.lat]).d) }));
 }
@@ -313,11 +336,28 @@ function drawMap(fit) {
     }
     if (fit && !S.nav) map.setBearing(0);
     if (fit) map.fitBounds(L.latLngBounds(list.flatMap(([, rr]) => lineOf(rr).map(p => [p[1], p[0]]))), { ...fitPadding(), maxZoom: 17 });
-  } else if (fit && (S.from || S.to)) {
+  } else {
+    drawNear();
+  }
+  if (!S.routes && !navRoute && fit && (S.from || S.to)) {
     const pts = [S.from, S.to].filter(Boolean).map(p => [p.lat, p.lon]);
     if (pts.length === 1) map.setView(pts[0], 16); else map.fitBounds(pts, { ...fitPadding(), maxZoom: 16 });
   }
   drawMe();
+}
+
+// 還沒查路線時的據點與熱點（依圖層開關）
+function drawNear() {
+  if (!S.near) return;
+  for (const h of P.layers.hot ? S.near.hotspots : []) {
+    L.marker([h.p[1], h.p[0]], { icon: icon('<div class="m-hot" title="事故熱點"><span><b>!</b></span></div>'), interactive: false }).addTo(layers.hot);
+  }
+  for (const s of S.near.spots) {
+    const kind = s.kind === 'police' ? 'police' : 'store';
+    if (!P.layers[kind]) continue;
+    L.marker([s.lat, s.lon], { icon: icon(`<div class="m-spot ${kind}">${kind === 'police' ? '警' : '店'}</div>`) })
+      .on('click', () => { S.spot = s.id; renderOverlay(); }).addTo(layers.spots);
+  }
 }
 
 function mePos() { return S.nav ? S.nav.me : S.gps; }
@@ -580,6 +620,7 @@ function onFix(pos) {
   if (!H.last || dist(H.last, p) > 8) H.last = p;
   S.gps = p;
   const n = S.nav;
+  if (!n && !S.routes) loadNear(p);
   if (!n || n.timer) return drawMe();
   if (n.gps !== 'ok') { n.gps = 'ok'; renderSheet(); }  // 收到定位後拿掉「正在取得 GPS」等提示
   n.me = p;
@@ -588,6 +629,7 @@ function onFix(pos) {
     if (++n.off >= 3 && !n.rerouting && Date.now() >= (n.retryAt || 0)) return reroute(p);
   } else {
     n.off = 0;
+    if (n.caption && !n.rerouting) n.caption = '';  // 回到路線上：拿掉偏離、斷線的提示
     n.pos = Math.max(n.pos, q.along);  // GPS 飄移時不倒退
   }
   update();
@@ -634,7 +676,8 @@ async function reroute(p) {
   }
   if (r && S.nav === n) {
     setNavRoute(r); n.retryAt = 0;
-    if (r.offline) { n.caption = '目前沒有網路，已用手機裡的離線路網重新規劃'; n.warn = false; }
+    n.caption = r.offline ? '目前沒有網路，已用手機裡的離線路網重新規劃' : ''; n.warn = false;
+    if (r.offline) setTimeout(() => { if (n.caption.startsWith('目前沒有網路，已用')) { n.caption = ''; renderTop(); } }, 8000);
     drawMap(false);
     if (S.share) window.SafeWalk.updateTrip({ route: n.pts });
     if (r.offline) saveNav(); else loadCorridor(n);
@@ -743,7 +786,7 @@ function update() {
   const n = S.nav; if (!n) return;
   while (n.fired < n.prompts.length && n.prompts[n.fired].at <= n.pos) {
     const q = n.prompts[n.fired++];
-    n.caption = q.text; n.warn = !!q.warn; speak(q.text);
+    speak(q.text);  // 轉彎、熱點等提示只用語音；畫面上方的轉彎卡片已經有方向
   }
   const { i } = pointAt(n.pts, n.cum, n.pos);
   if (n.doneLine) n.doneLine.setLatLngs([...n.pts.slice(0, i), pointAt(n.pts, n.cum, n.pos).p].map(c => [c[1], c[0]]));
@@ -919,7 +962,7 @@ const A = {
     if (!p) return toast('需要先取得你的位置');
     S.spot = null; renderOverlay();
     try {
-      const res = await api('/routes', { from_lat: p[1], from_lon: p[0], to_lat: s.lat, to_lon: s.lon, night: S.night });
+      const res = await api('/routes', { from_lat: p[1], from_lon: p[0], to_lat: s.lat, to_lon: s.lon, ...(S.routes ? { night: S.night } : {}) });
       startNav(res.routes.find(x => x.mode === 'friendly') || res.routes[0], 'spot', { name: s.name, lon: s.lon, lat: s.lat, fence: null });
     } catch (e) { toast('無法規劃前往據點的路線：' + e.message); }
   },
@@ -1216,7 +1259,7 @@ function renderOverlay() {
     const tel = sp.phone ? sp.phone.replace(/[^\d#]/g, '') : '';
     html += `<div class="popup">
       <div style="display:flex;justify-content:space-between;gap:8px"><div class="nm">${esc(sp.name)}</div><button data-act="closeSpot" style="color:var(--color-neutral-600);line-height:0">${svg(ICON.close, 18)}</button></div>
-      <div class="sub small">${sp.kind === 'police' ? '警察局／派出所' : '便利商店'} · 24 小時 · 距路線約 ${sp.toRoute} 公尺${sp.phone ? ' · ' + esc(sp.phone) : ''}</div>
+      <div class="sub small">${sp.kind === 'police' ? '警察局／派出所' : '便利商店'} · 24 小時 · ${sp.toRoute != null ? '距路線約 ' + sp.toRoute : '距離約 ' + Math.round(S.gps ? dist(S.gps, [sp.lon, sp.lat]) : sp.distance_m)} 公尺${sp.phone ? ' · ' + esc(sp.phone) : ''}</div>
       <div class="grid2"><a class="call ${tel ? '' : 'dis'}" href="tel:${tel}">${svg(ICON.phone, 16)}撥打電話</a><button class="go" data-act="goSpot">${svg(ICON.nav, 16)}導航前往</button></div>
     </div>`;
   }
