@@ -79,7 +79,7 @@ function render() {
 
   if (V.view === 'login') {
     body = brand + formError() + `
-      ${field('account', 'Email 或手機號碼', 'text', 'name@example.com 或 0912345678')}
+      ${field('account', 'Email 或手機號碼', 'text', '')}
       ${field('password', '密碼', 'password', '請輸入密碼')}
       <div style="display:flex;justify-content:flex-end;margin-top:-8px"><button class="linkbtn" data-a="go" data-v="forgot">忘記密碼？</button></div>
       ${btn('login', '登入')}
@@ -102,23 +102,23 @@ function render() {
   } else if (V.view === 'smsReg') {
     body = brand + `
       <div class="t2">使用手機號碼註冊</div>
-      <div class="hint">不用設定密碼，之後用手機簡訊驗證碼登入。</div>` + formError() + `
+      ` + formError() + `
       ${field('name', '稱呼', 'text', '')}
-      ${field('phone', '手機號碼', 'tel', '0912345678', '會傳 6 位數簡訊驗證碼，確認號碼是你的')}
+      ${field('phone', '手機號碼', 'tel', '')}
       ${btn('smsRegister', '傳送驗證碼')}
       <button class="ghost full" data-a="go" data-v="register">使用其他方式註冊</button>`;
   } else if (V.view === 'forgot') {
     body = brand + `
       <div class="t2">忘記密碼</div>
       <div class="hint">輸入註冊時的 Email 或手機號碼。Email 會收到重設密碼的連結，手機會收到簡訊驗證碼。</div>` + formError() + `
-      ${field('account', 'Email 或手機號碼', 'text', 'name@example.com 或 0912345678')}
+      ${field('account', 'Email 或手機號碼', 'text', '')}
       ${btn('forgot', '送出')}
       <button class="ghost full" data-a="go" data-v="login">返回登入</button>`;
   } else if (V.view === 'sms') {
     body = brand + `
       <div class="t2">手機簡訊登入</div>
       <div class="hint">不用密碼，輸入手機號碼後會收到 6 位數驗證碼。</div>` + formError() + `
-      ${field('phone', '手機號碼', 'tel', '0912345678')}
+      ${field('phone', '手機號碼', 'tel', '')}
       ${btn('sendSms', '傳送驗證碼')}
       <button class="ghost full" data-a="go" data-v="login">使用其他方式登入</button>`;
   } else if (V.view === 'code') {
